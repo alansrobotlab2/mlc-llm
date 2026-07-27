@@ -672,11 +672,18 @@ footgun, and §3's note that `profile_decode.py` still trips it). Always pass `-
 | `lib_convfused.so` | §10 in_proj merge + §11 in-place recurrent state + §13 in-place conv state — the §14 A/B baseline |
 | `lib_inplace.so` | the §11 build — the §13 A/B baseline |
 | `lib_copypath.so` | same tree, same flags, `MLC_QWEN35_INPLACE_STATE=0` — the §11 A/B baseline. Note that toggle now disables the conv fusion too, since both hang off `state_io` |
-| `lib.so` | the older §10 build (35B: byte-size-identical to `lib_copypath.so` at 166 MB) |
+| `lib.so` | **rebuilt 2026-07-27 at the current defaults — no longer the stale §10 build.** Same configuration as `lib_blkk64.so` and verified so: symbol check 4, state gate **139/139 in both modes with the same near-tie counts (3/5 radix, 2/5 disable)**, and a prose A/B at pp512 837.58 vs 841.02 (−0.41%) / tg512 59.94 vs 59.96 — both inside the ~0.5% run-to-run spread. Exists so tooling that globs or defaults to `lib.so` picks up the current build instead of a two-day-old one. The previous 166 MB §10 build is kept as `lib_pre20260725.so.bak` |
 
 ⚠️ **The 35B `lib_convfused.so` is the only one of these built with `MLC_MOE_GEMM_V2=1`
 deliberately verified** (`nm -D | grep -c 'group_gemm_v2\|moe_dispatch_tables'` → 4). Any 35B lib
-rebuilt without that env var is not comparable to these — see the §8 warning.
+rebuilt without that env var is not comparable to these — see the §8 warning. `lib.so` and
+`lib_blkk64.so` are now verified too, by the same check.
+
+⚠️ **`dist/qwen3_6-35B-A3B-q4f16_1/` (no `_fused`) is a pre-§10 snapshot and cannot be used.** Its
+186-shard weights predate the `in_proj_qkvzab` merge — 0 occurrences, against 60 in `_fused` — so any
+lib compiled from today's model code asks for 60 params that directory does not have. Both dirs
+carry the same `model_type` and `quantization`, so nothing warns you; the shard count and that
+param name are the only tells. Use `_fused` for everything.
 
 The `_fused` dirs are the §10 builds and are the ones to bench against; the non-fused 35B dir is the
 pre-merge baseline, worth keeping until the merge is committed.
