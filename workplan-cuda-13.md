@@ -6080,3 +6080,47 @@ MoE-VL model to exist first:
 They overlap — flash removes the score tensor that static specialization is helping dlight tile — so
 they are not additive and the combined figure has to be measured, not summed. **Neither is on the
 critical path to correctness**; both are recorded here so the ttft number is not a surprise later.
+
+### 24.6 The 35B VL model is built, converted and compiled — and one gate is still open
+
+**Built and verified statically (A1–A3, commit `8806349a`).** `qwen3_5_moe_vl` exports 56 functions
+/ 876 params; the loader resolves them from 1026 HF tensors with **zero missing** and **all 333
+`model.visual.*` covered**; the only ignored tensors are the 19 `mtp.*` (the MoE path has no MTP
+head). `q4f16_1` quantizes the backbone (241 quantized params) and leaves all 333 visual params fp16.
+The text-only 35B's exported IRModule is **byte-for-byte identical** across 69,250 lines pre- and
+post-A1, so the shipped `lib_blkk64.so` cannot have changed and no A/B was needed.
+
+**Converted and compiled.** `dist/qwen3_6-35B-A3B-vl-q4f16_1/`, 19.019 GB of params at 4.544
+bits/param, 217 shards; `lib_vl.so` built with `MLC_MOE_GEMM_V2=1`, 22.0 GB total with a 4K KV cache.
+The lib loads and exposes `image_embed`, `batch_prefill`, `batch_prefill_with_history`,
+`batch_decode`, `batch_verify`.
+
+**Still open — the 35B has no correctness gate yet.** Two separate obstacles, and neither is the
+model:
+
+1. **The reference leg does not fit while the box is busy.** The fp8 route of §6.1 needs ~37.5 GB;
+   this box shares 61 GB between CPU and GPU and the ROS stack (`alfie_bringup`, one 24.5 GB python
+   process plus `parakeet_asr` at 4 GB and `nanoowl` at 2.6 GB) leaves ~20 GB. `from_pretrained`
+   dies in `caching_allocator_warmup` before loading a shard. **This is a scheduling question, not
+   an engineering one** — the same gate should run unchanged on a quiet box.
+2. **A tower-only gate was attempted and withdrawn.** The idea was to sidestep (1) by comparing just
+   the 446.6 M-param tower against `Qwen3_5MoeVisionModel`, which the FP8 release keeps in bf16
+   (`modules_to_not_convert` lists the whole tower), making it an *exact* oracle rather than a W8A16
+   one. It failed its own control: the 0.8B leg, whose tower is proven by the 184/184 end-to-end
+   gate, read `rel_max` 86.7. Per-tensor diffing against HF's internals localized it —
+
+   | tensor | ours vs HF |
+   |---|---|
+   | `pixel_values` | abs_max 0.008 ✅ |
+   | `pos_embeds` | abs_max 0.0019 ✅ |
+   | `rotary_cos` / `rotary_sin` | **abs_max 2.0 / 1.99 ❌** |
+
+   So our preprocessor's vision rotary is laid out differently from HF's, and our tower's apply is
+   matched to *ours* — which is why end-to-end parity passes while a harness that mixes the two does
+   not. Reproducing HF's `reshape(seq_len, -1)`-before-`cat` ordering did not close it. The script
+   was **deleted rather than shipped**: a gate that fails its known-good control is worse than no
+   gate. The localization above is the value; start the next attempt from it, not from scratch.
+
+**What the 184/184 rerun did establish:** the 0.8B VL gate still passes (margin verdict PASS at
+τ=2.0) with the `validate.py` changes in place, so `_vl_preproc_kwargs`, `--vl5-cache` and the
+`_load_hf_vl` fp8 route are regression-clean.

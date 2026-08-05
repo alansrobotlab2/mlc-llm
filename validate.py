@@ -124,6 +124,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--perf-max-history", type=int, default=None, help="--perf-vl5: RNN-state max_history. Default measures both 1 ('disable'-equivalent) and 64 ('radix'-equivalent).")
 
     p.add_argument("--vl-cache", default=str(CACHE_FILE_VL), help="Path to reference_outputs_vl.pt (Phase 10 Stage 1).")
+    p.add_argument("--vl5-cache", default=str(CACHE_FILE_VL5), help="Path to the 5-prompt multimodal reference cache. Per-model: the 0.8B and the 35B-A3B need separate caches (different tokenizer positions and tower).")
     p.add_argument("--vl-image", default=str(VL_FIXTURE_IMAGE), help="Fixed image fixture for --reference-vl.")
     p.add_argument("--vl-query", default=VL_FIXED_QUERY, help="Fixed text query paired with the image fixture.")
 
@@ -638,6 +639,24 @@ def _load_hf_vl(model_id: str, dtype: str, device: str):
     torch_dtype = torch.float16 if dtype == "float16" else torch.float32
     print(f"[ref-vl] Loading model via {loader_name} on {device}, dtype={dtype}")
 
+    # Same fp8 route `load_hf` takes, and for the same reason (§6.1): the 35B-A3B VL
+    # reference only fits this box as fp8 (37.5 GB vs 72 GB bf16), and sm_87 has no fp8
+    # arithmetic, so the linears go through a software weight-only dequant with the
+    # stored weights left fp8. Result is W8A16 — a *more* accurate oracle than real fp8
+    # inference, but weights still carry e4m3 block rounding, so expect near-tie flips
+    # against a 4-bit MLC build exactly like the 0.8B q4f16_g16e row.
+    #
+    # For the vision gate specifically this is a good deal: the fp8 checkpoint's
+    # `modules_to_not_convert` keeps the **entire vision tower in bf16**, so the tower
+    # comparison is against unquantized weights even though the backbone is fp8.
+    import fp8_software_dequant
+
+    is_fp8 = fp8_software_dequant.is_fp8_checkpoint(model_id)
+    if is_fp8:
+        fp8_software_dequant.install()
+        torch_dtype = torch.bfloat16
+        print("[ref-vl] fp8 checkpoint — forcing bfloat16 for the unquantized modules")
+
     if device.startswith("cuda"):
         free_b, total_b = torch.cuda.mem_get_info(device)
         print(f"[ref-vl] {device} mem before load: free={free_b/1e9:.2f} GiB / total={total_b/1e9:.2f} GiB")
@@ -651,7 +670,11 @@ def _load_hf_vl(model_id: str, dtype: str, device: str):
         low_cpu_mem_usage=True,
     ).eval()
 
-    if dtype == "float16":
+    # Skipped for fp8: .half()/.float() would cast the fp8 weights up and blow the
+    # memory budget that picking an fp8 checkpoint bought in the first place.
+    if is_fp8:
+        print("[ref-vl] fp8 checkpoint — skipping the .half()/.float() dtype forcing")
+    elif dtype == "float16":
         model = model.half()
     elif dtype == "float32":
         model = model.float()
@@ -849,6 +872,29 @@ def _load_vl_pos_embed_weight(model_id: str) -> np.ndarray:
     with safe_open(Path(snap) / shard, framework="numpy") as f:
         w = f.get_tensor(key)
     return np.asarray(w, dtype=np.float32)
+
+
+def _vl_preproc_kwargs(model_dir) -> dict:
+    """Tower geometry for `preprocess_image`, read from the built model's own config.
+
+    `preprocess_image` defaults to the 0.8B's tower (hidden 768 / 12 heads). The
+    35B-A3B's is hidden 1152 / 16 heads, which changes both the pos-embed width and
+    the vision rotary's head_dim (64 -> 72). Taking these from the shipped
+    mlc-chat-config rather than a constant is what lets one driver serve both models —
+    and it is read from the *built* model, so a mismatch against the lib is impossible.
+    """
+    import json as _json
+
+    with open(Path(model_dir) / "mlc-chat-config.json", encoding="utf-8") as f:
+        vc = _json.load(f)["model_config"]["vision_config"]
+    return {
+        "patch_size": int(vc["patch_size"]),
+        "temporal_patch_size": int(vc["temporal_patch_size"]),
+        "spatial_merge_size": int(vc["spatial_merge_size"]),
+        "vision_hidden_size": int(vc["hidden_size"]),
+        "vision_num_heads": int(vc["num_heads"]),
+        "num_position_embeddings": int(vc.get("num_position_embeddings", 2304)),
+    }
 
 
 def run_greedy_parity_vl(args: argparse.Namespace) -> None:
@@ -1090,7 +1136,7 @@ def run_reference_vl5(args: argparse.Namespace) -> None:
     `prefill_logits_last`, `generated_token_ids`. No tower-internal hooks
     (parity is the headline; tower internals are validated separately).
     """
-    cache_path = CACHE_FILE_VL5
+    cache_path = Path(args.vl5_cache)
     if cache_path.exists() and not args.regen:
         print(f"[ref-vl5] Cache exists at {cache_path}. Use --regen to rebuild. Exiting.")
         return
@@ -1185,7 +1231,7 @@ def run_reference_vl5(args: argparse.Namespace) -> None:
 
 def run_greedy_parity_vl5(args: argparse.Namespace) -> None:
     """Drive the compiled VL lib on each of the 5 prompts and aggregate."""
-    cache_path = CACHE_FILE_VL5
+    cache_path = Path(args.vl5_cache)
     if not cache_path.exists():
         print(f"[parity-vl5] No cache at {cache_path}. Run --reference-vl5 first.")
         sys.exit(1)
@@ -1223,7 +1269,9 @@ def run_greedy_parity_vl5(args: argparse.Namespace) -> None:
     # Image preprocess once (same fixture across all 5 prompts).
     pos_embed_weight = _load_vl_pos_embed_weight(args.model)
     rgb = np.asarray(Image.open(cache["image_path"]).convert("RGB"), dtype=np.uint8)
-    pre = preprocess_image(rgb, pos_embed_weight=pos_embed_weight)
+    pre = preprocess_image(
+        rgb, pos_embed_weight=pos_embed_weight, **_vl_preproc_kwargs(model_dir)
+    )
     pixel_values_d = tvm.runtime.tensor(pre.pixel_values, device=dev)
     pos_embeds_d = tvm.runtime.tensor(pre.pos_embeds, device=dev)
     rotary_cos_d = tvm.runtime.tensor(pre.rotary_cos, device=dev)
@@ -1435,7 +1483,7 @@ def run_perf_vl5(args: argparse.Namespace) -> None:
          engine cannot drive this vision tower at all. Everything here runs on
          the raw VM.
     """
-    cache_path = CACHE_FILE_VL5
+    cache_path = Path(args.vl5_cache)
     if not cache_path.exists():
         print(f"[perf-vl5] No cache at {cache_path}. Run --reference-vl5 first.")
         sys.exit(1)
@@ -1473,7 +1521,9 @@ def run_perf_vl5(args: argparse.Namespace) -> None:
 
     pos_embed_weight = _load_vl_pos_embed_weight(args.model)
     rgb = np.asarray(Image.open(cache["image_path"]).convert("RGB"), dtype=np.uint8)
-    pre = preprocess_image(rgb, pos_embed_weight=pos_embed_weight)
+    pre = preprocess_image(
+        rgb, pos_embed_weight=pos_embed_weight, **_vl_preproc_kwargs(model_dir)
+    )
     pixel_values_d = tvm.runtime.tensor(pre.pixel_values, device=dev)
     pos_embeds_d = tvm.runtime.tensor(pre.pos_embeds, device=dev)
     rotary_cos_d = tvm.runtime.tensor(pre.rotary_cos, device=dev)
