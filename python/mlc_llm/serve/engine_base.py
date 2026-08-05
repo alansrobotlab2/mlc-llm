@@ -601,7 +601,14 @@ class MLCEngineBase:
         for i, model_info in enumerate(models):
             model_info.model_lib = model_args[i][1]
             with open(model_config_paths[i], encoding="utf-8") as file:
-                self.model_config_dicts.append(json.load(file))
+                cfg = json.load(file)
+            # Dynamic-resolution vision models need one weight on the *host* at
+            # request-admission time (the learned pos_embed grid, for the bilinear
+            # interpolation `preprocess_image` does), and the config dict is the only
+            # thing that reaches `ImageData.from_url`. Record where it came from so
+            # that weight can be found. Private key — not part of mlc-chat-config.
+            cfg["_model_dir"] = str(Path(model_config_paths[i]).parent)
+            self.model_config_dicts.append(cfg)
 
         # - Print logging info for regarding the mode selection.
         if engine_config.verbose:

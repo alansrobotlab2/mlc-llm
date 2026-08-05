@@ -127,12 +127,35 @@ class TokenData : public Data {
 
 /****************** ImageDataNode ******************/
 
-/*! \brief The class of image data, containing a 3D array of pixel values. */
+/*!
+ * \brief The class of image data.
+ *
+ * Two shapes of vision model are supported, distinguished by whether `aux` is empty:
+ *
+ *  - **Fixed-resolution (llava, phi3v)** — `aux` is empty and `image` holds raw NHWC
+ *    pixels. The model derives resize/crop shapes from its own model type, and
+ *    `embed_size` is a constant of the architecture.
+ *  - **Dynamic-resolution (Qwen3-VL)** — `image` holds the flattened patch tensor
+ *    `pixel_values (N, C·T·P·P)` and `aux` holds `{pos_embeds, rotary_cos,
+ *    rotary_sin}`, all produced by the Python preprocessor. There is no single
+ *    resize shape: `embed_size` is `N / spatial_merge_size²` and depends on the
+ *    image, so it is computed at preprocess time and carried here.
+ *
+ * Keeping the preprocessing in Python (`qwen3_5_vl_image.preprocess_image`) rather
+ * than reimplementing smart_resize / pos-embed interpolation / vision rotary in C++
+ * keeps one source of truth for math that the parity gate already covers.
+ */
 class ImageDataNode : public DataNode {
  public:
-  /*! \brief The pixel values. */
+  /*! \brief Raw pixels (fixed-resolution models) or `pixel_values` (dynamic). */
   Tensor image;
+  /*! \brief Extra preprocessed inputs. Empty, or {pos_embeds, rotary_cos, rotary_sin}. */
+  Array<Tensor> aux;
+  /*! \brief Number of LM token slots this image occupies. */
   int embed_size;
+
+  /*! \brief Whether this image carries preprocessor output rather than raw pixels. */
+  bool IsPreprocessed() const { return !aux.empty(); }
 
   int GetLength() const final;
   ObjectRef GetEmbedding(Model model, ObjectRef* dst = nullptr, int offset = 0) const final;
@@ -148,6 +171,7 @@ class ImageDataNode : public DataNode {
 class ImageData : public Data {
  public:
   explicit ImageData(Tensor image, int embed_size);
+  explicit ImageData(Tensor image, Array<Tensor> aux, int embed_size);
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(ImageData, Data, ImageDataNode);
 };

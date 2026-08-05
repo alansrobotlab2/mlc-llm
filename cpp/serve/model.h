@@ -110,10 +110,16 @@ class ModelObj : public Object {
 
   /*!
    * \brief Compute embeddings for the input image.
-   * \param image The image to compute embedding for.
+   * \param image The image to compute embedding for. Takes the whole `ImageData`
+   *        rather than a bare tensor because the two families of vision model need
+   *        different arguments: fixed-resolution models (llava, phi3v) need raw
+   *        pixels plus resize/crop shapes derived here, while dynamic-resolution
+   *        models (Qwen3-VL) need the four tensors their preprocessor produced.
+   *        See `ImageDataNode` for the distinction.
    * \return The computed embeddings.
    */
-  virtual ObjectRef ImageEmbed(const Tensor& image, ObjectRef* dst = nullptr, int offset = 0) = 0;
+  virtual ObjectRef ImageEmbed(const ImageData& image, ObjectRef* dst = nullptr,
+                               int offset = 0) = 0;
 
   /*!
    * \brief Fuse the embeddings and hidden_states.

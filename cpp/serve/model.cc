@@ -125,24 +125,49 @@ class ModelImpl : public ModelObj {
     }
   }
 
-  ObjectRef ImageEmbed(const Tensor& image, ObjectRef* dst, int offset) final {
+  ObjectRef ImageEmbed(const ImageData& image_data, ObjectRef* dst, int offset) final {
     NVTXScopedRange nvtx_scope("ImageEmbed");
     TVM_FFI_ICHECK(ft_.image_embed_func_.defined())
         << "`image_embed` function is not found in the model. ";
 
-    int tmp_h = 0, tmp_w = 0;
-    CalculateResizeShape(image, this->model_type_, &tmp_h, &tmp_w);
-    Shape resize_h = {tmp_h};
-    Shape resize_w = {tmp_w};
+    const Tensor& image = image_data->image;
+    ObjectRef embeddings{nullptr};
 
-    CalculateCropShape(image, this->model_type_, &tmp_h, &tmp_w);
-    Shape crop_h = {tmp_h};
-    Shape crop_w = {tmp_w};
+    if (image_data->IsPreprocessed()) {
+      // Dynamic-resolution (Qwen3-VL). The Python preprocessor already produced
+      // everything the tower needs, so there is nothing to derive here — no resize,
+      // no crop, and no per-model-type shape table. Signature is
+      // `image_embed(pixel_values, pos_embeds, rotary_cos, rotary_sin, params)`.
+      TVM_FFI_ICHECK_EQ(image_data->aux.size(), 3)
+          << "A preprocessed ImageData must carry exactly {pos_embeds, rotary_cos, rotary_sin}; got "
+          << image_data->aux.size();
+      auto pixel_values = ft_.CopyToWorker0(image, "pixel_values", image.Shape());
+      auto pos_embeds = ft_.CopyToWorker0(image_data->aux[0], "pos_embeds",
+                                          image_data->aux[0].Shape());
+      auto rotary_cos = ft_.CopyToWorker0(image_data->aux[1], "vision_rotary_cos",
+                                          image_data->aux[1].Shape());
+      auto rotary_sin = ft_.CopyToWorker0(image_data->aux[2], "vision_rotary_sin",
+                                          image_data->aux[2].Shape());
+      embeddings =
+          ft_.image_embed_func_(pixel_values, pos_embeds, rotary_cos, rotary_sin, params_)
+              .cast<ObjectRef>();
+    } else {
+      // Fixed-resolution (llava, phi3v): raw NHWC pixels plus resize/crop derived
+      // from the model type.
+      int tmp_h = 0, tmp_w = 0;
+      CalculateResizeShape(image, this->model_type_, &tmp_h, &tmp_w);
+      Shape resize_h = {tmp_h};
+      Shape resize_w = {tmp_w};
 
-    auto image_dref_or_nd = ft_.CopyToWorker0(image, "image", image.Shape());
-    ObjectRef embeddings =
-        ft_.image_embed_func_(image_dref_or_nd, resize_h, resize_w, crop_h, crop_w, params_)
-            .cast<ObjectRef>();
+      CalculateCropShape(image, this->model_type_, &tmp_h, &tmp_w);
+      Shape crop_h = {tmp_h};
+      Shape crop_w = {tmp_w};
+
+      auto image_dref_or_nd = ft_.CopyToWorker0(image, "image", image.Shape());
+      embeddings =
+          ft_.image_embed_func_(image_dref_or_nd, resize_h, resize_w, crop_h, crop_w, params_)
+              .cast<ObjectRef>();
+    }
     if (dst != nullptr) {
       TVM_FFI_ICHECK(dst->defined());
       ft_.nd_copy_embedding_to_offset_func_(embeddings, *dst, offset);

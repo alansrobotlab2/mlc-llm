@@ -9,6 +9,45 @@ from tvm.runtime import Object, Tensor
 
 from . import _ffi_api
 
+# Vision models whose token count depends on the image (dynamic resolution), so the
+# preprocessor has to run at request-admission time rather than in the engine.
+QWEN3_VL_MODEL_TYPES = ("qwen3_5_vl", "qwen3_5_moe_vl")
+
+_POS_EMBED_CACHE: Dict[str, "object"] = {}  # noqa: UP006
+
+
+def _load_qwen3_vl_pos_embed(config: Dict):  # noqa: UP006
+    """The learned `visual.pos_embed.weight` grid, read once per model directory.
+
+    `preprocess_image` interpolates this (2304, vision_hidden) grid onto the image's
+    own patch grid on the host, so the weight is needed outside the compiled model.
+    It comes from the model's converted params, not from HuggingFace — that keeps
+    serving on exactly the weights the lib was built with.
+    """
+    import numpy as np
+
+    model_dir = config.get("_model_dir")
+    if model_dir is None:
+        raise ValueError(
+            "Serving a dynamic-resolution vision model needs the model directory on the "
+            "config (key `_model_dir`) to load `visual.pos_embed.weight`."
+        )
+    if model_dir in _POS_EMBED_CACHE:
+        return _POS_EMBED_CACHE[model_dir]
+
+    from tvm.contrib import tvmjs
+
+    params, _meta = tvmjs.load_tensor_cache(model_dir, tvm.cpu())
+    key = "visual.pos_embed.weight"
+    if key not in params:
+        raise KeyError(
+            f"{key!r} not found in the converted params at {model_dir}. "
+            "Was this model converted with a VL model type?"
+        )
+    weight = np.asarray(params[key].numpy(), dtype=np.float32)
+    _POS_EMBED_CACHE[model_dir] = weight
+    return weight
+
 
 @tvm_ffi.register_object("mlc.serve.Data")
 class Data(Object):
@@ -62,22 +101,59 @@ class TokenData(Data):
 # mypy: disable-error-code="attr-defined"
 @tvm_ffi.register_object("mlc.serve.ImageData")
 class ImageData(Data):
-    """The class of image data, containing the image as Tensor.
+    """The class of image data.
+
+    Two shapes of vision model are supported, distinguished by whether ``aux`` is given:
+
+    * **Fixed-resolution** (llava, phi3_v) — ``image`` is raw NHWC pixels and
+      ``embed_size`` is a constant of the architecture. The engine derives resize and
+      crop shapes from the model type.
+    * **Dynamic-resolution** (Qwen3-VL) — ``image`` is the flattened patch tensor
+      ``pixel_values (N, C*T*P*P)`` and ``aux`` is
+      ``(pos_embeds, rotary_cos, rotary_sin)``. There is no single resize shape, so
+      ``embed_size`` is ``N // spatial_merge_size**2`` and depends on the image.
 
     Parameters
     ----------
     image : tvm.runtime.Tensor
-        The image data.
+        Raw pixels, or ``pixel_values`` for a dynamic-resolution model.
+    embed_size : int
+        Number of LM token slots this image occupies.
+    aux : Optional[Tuple[Tensor, Tensor, Tensor]]
+        ``(pos_embeds, rotary_cos, rotary_sin)`` for a dynamic-resolution model.
     """
 
-    def __init__(self, image: Tensor, embed_size: int):
-        self.embed_size = embed_size
-        self.__init_handle_by_constructor__(_ffi_api.ImageData, image, embed_size)
+    def __init__(
+        self,
+        image: Tensor,
+        embed_size: int,
+        aux: Optional[Tuple[Tensor, Tensor, Tensor]] = None,  # noqa: UP006,UP007
+    ):
+        # No Python-side attribute: tvm_ffi's Object uses __slots__, so the old
+        # `self.embed_size = embed_size` raised AttributeError on *every*
+        # construction — this path simply had no caller that reached it. The value
+        # lives on the C++ node and is read back through FFI.
+        if aux is None:
+            self.__init_handle_by_constructor__(_ffi_api.ImageData, image, embed_size)
+        else:
+            self.__init_handle_by_constructor__(
+                _ffi_api.ImageDataWithAux, image, list(aux), embed_size
+            )
 
     @property
     def image(self) -> Tensor:
         """Return the image data."""
         return _ffi_api.ImageDataGetImage(self)
+
+    @property
+    def aux(self) -> List[Tensor]:  # noqa: UP006
+        """Preprocessed extras, or an empty list for a fixed-resolution model."""
+        return list(_ffi_api.ImageDataGetAux(self))
+
+    @property
+    def embed_size(self) -> int:
+        """Number of LM token slots this image occupies."""
+        return int(_ffi_api.ImageDataGetEmbedSize(self))
 
     def __len__(self):
         return self.embed_size
@@ -104,6 +180,9 @@ class ImageData(Data):
         else:
             raise ValueError(f"Unsupported image URL format: {url}")
 
+        if config["model_type"] in QWEN3_VL_MODEL_TYPES:
+            return ImageData._from_pil_qwen3_vl(image_tensor, config)
+
         # image_embed_size = ImageData.get_embed_size(config)
         # TODO: fix these hard-coded values for phi3.5-vision and llava
         image_embed_size = 576
@@ -113,6 +192,47 @@ class ImageData(Data):
         image_features = tvm.runtime.tensor(image_tensor)
         image_data = ImageData(image_features, image_embed_size)
         return image_data
+
+    @staticmethod
+    def _from_pil_qwen3_vl(image, config: Dict) -> "ImageData":  # noqa: UP006
+        """Run the Qwen3-VL preprocessor and carry its four tensors.
+
+        Dynamic resolution means the token count is not a constant of the
+        architecture — it is ``num_patches // spatial_merge_size**2`` after
+        ``smart_resize``, so it can only be known once the image has been processed.
+        That is why this runs here, at request-admission time, rather than in the
+        engine: the chat template needs the count to emit the right number of
+        ``<|image_pad|>`` tokens, and the C++ side needs it for ``GetLength``.
+
+        The math lives in ``qwen3_5_vl_image.preprocess_image`` and is shared with the
+        parity gate, so serving and validation cannot drift apart.
+        """
+        import numpy as np
+
+        from mlc_llm.model.qwen3_5_vl.qwen3_5_vl_image import preprocess_image
+
+        vision_cfg = config["model_config"]["vision_config"]
+        pos_embed_weight = _load_qwen3_vl_pos_embed(config)
+        pre = preprocess_image(
+            np.asarray(image, dtype=np.uint8),
+            pos_embed_weight=pos_embed_weight,
+            patch_size=int(vision_cfg["patch_size"]),
+            temporal_patch_size=int(vision_cfg["temporal_patch_size"]),
+            spatial_merge_size=int(vision_cfg["spatial_merge_size"]),
+            vision_hidden_size=int(vision_cfg["hidden_size"]),
+            vision_num_heads=int(vision_cfg["num_heads"]),
+            num_position_embeddings=int(vision_cfg.get("num_position_embeddings", 2304)),
+        )
+        embed_size = pre.num_image_tokens(int(vision_cfg["spatial_merge_size"]))
+        return ImageData(
+            tvm.runtime.tensor(pre.pixel_values),
+            embed_size,
+            aux=(
+                tvm.runtime.tensor(pre.pos_embeds),
+                tvm.runtime.tensor(pre.rotary_cos),
+                tvm.runtime.tensor(pre.rotary_sin),
+            ),
+        )
 
     @staticmethod
     def get_embed_size(config: Dict) -> int:  # noqa: UP006

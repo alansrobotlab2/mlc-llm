@@ -124,9 +124,13 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 
 /****************** ImageData ******************/
 
-ImageData::ImageData(Tensor image, int embed_size) {
+ImageData::ImageData(Tensor image, int embed_size)
+    : ImageData(std::move(image), Array<Tensor>(), embed_size) {}
+
+ImageData::ImageData(Tensor image, Array<Tensor> aux, int embed_size) {
   ObjectPtr<ImageDataNode> n = tvm::ffi::make_object<ImageDataNode>();
   n->image = std::move(image);
+  n->aux = std::move(aux);
   n->embed_size = embed_size;
   data_ = std::move(n);
 }
@@ -134,7 +138,7 @@ ImageData::ImageData(Tensor image, int embed_size) {
 int ImageDataNode::GetLength() const { return embed_size; }
 
 ObjectRef ImageDataNode::GetEmbedding(Model model, ObjectRef* dst, int offset) const {
-  return model->ImageEmbed(image, dst, offset);
+  return model->ImageEmbed(GetRef<ImageData>(this), dst, offset);
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -142,7 +146,14 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef()
       .def("mlc.serve.ImageData",
            [](Tensor image, int embed_size) { return ImageData(std::move(image), embed_size); })
-      .def("mlc.serve.ImageDataGetImage", [](ImageData data) { return data->image; });
+      // Dynamic-resolution form: `aux` is {pos_embeds, rotary_cos, rotary_sin}.
+      .def("mlc.serve.ImageDataWithAux",
+           [](Tensor image, Array<Tensor> aux, int embed_size) {
+             return ImageData(std::move(image), std::move(aux), embed_size);
+           })
+      .def("mlc.serve.ImageDataGetImage", [](ImageData data) { return data->image; })
+      .def("mlc.serve.ImageDataGetAux", [](ImageData data) { return data->aux; })
+      .def("mlc.serve.ImageDataGetEmbedSize", [](ImageData data) { return data->embed_size; });
 }
 
 /****************** SampleResult ******************/
