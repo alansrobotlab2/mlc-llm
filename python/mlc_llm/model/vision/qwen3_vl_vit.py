@@ -68,6 +68,54 @@ class Qwen3VLVisionConfig:
     def head_dim(self) -> int:
         return self.hidden_size // self.num_heads
 
+    @classmethod
+    def from_hf(cls, vision_config, lm_hidden_size: int) -> "Qwen3VLVisionConfig":
+        """Parse an HF ``vision_config`` block. Shared by every Qwen3.5/3.6 VL config.
+
+        The tower runs in **fp16 unconditionally**: TVM's ``topi::layer_norm`` supports
+        only fp32/fp16 (it asserts at compile if asked for bf16). The merger output is
+        cast to the LM dtype on the way out of ``image_embed``.
+
+        Every field is read from the checkpoint rather than assumed — the 0.8B and the
+        35B-A3B differ in depth (12 vs 27), hidden (768 vs 1152), heads (12 vs 16),
+        intermediate (3072 vs 4304) and out_hidden (1024 vs 2048), and only the
+        patch/merge/pos-embed geometry is shared.
+        """
+        if vision_config is None:
+            raise ValueError("A VL config requires `vision_config`.")
+        if isinstance(vision_config, cls):
+            cfg = vision_config
+        elif isinstance(vision_config, dict):
+            vc = vision_config
+            cfg = cls(
+                depth=int(vc.get("depth", 12)),
+                hidden_size=int(vc.get("hidden_size", 768)),
+                intermediate_size=int(vc.get("intermediate_size", 3072)),
+                num_heads=int(vc.get("num_heads", 12)),
+                out_hidden_size=int(vc.get("out_hidden_size", lm_hidden_size)),
+                in_channels=int(vc.get("in_channels", 3)),
+                patch_size=int(vc.get("patch_size", 16)),
+                temporal_patch_size=int(vc.get("temporal_patch_size", 2)),
+                spatial_merge_size=int(vc.get("spatial_merge_size", 2)),
+                num_position_embeddings=int(vc.get("num_position_embeddings", 2304)),
+                hidden_act=str(vc.get("hidden_act", "gelu_pytorch_tanh")),
+                rope_theta=float(vc.get("rope_theta", 10000.0)),
+                dtype="float16",
+            )
+        else:
+            raise TypeError(
+                f"vision_config must be a dict or Qwen3VLVisionConfig, got {type(vision_config)}"
+            )
+
+        # Phase 10 R-9: the merger output feeds the LM embedding stream directly, so a
+        # mismatch here is a silent rank error at scatter time rather than a load failure.
+        if cfg.out_hidden_size != lm_hidden_size:
+            raise ValueError(
+                f"vision_config.out_hidden_size ({cfg.out_hidden_size}) must equal text "
+                f"hidden_size ({lm_hidden_size}); merger output feeds the LM directly."
+            )
+        return cfg
+
 
 def _rotate_half(x: Tensor) -> Tensor:
     """``[x1, x2] -> [-x2, x1]`` along the last axis (NeoX/half-split)."""
@@ -265,7 +313,18 @@ class Qwen3VLVisionTower(nn.Module):
     weight ``visual.pos_embed.weight`` straight in. Bilinear interpolation onto
     the per-image grid is computed externally (in Python, from
     ``image_grid_thw``) and passed in via ``pos_embeds``.
+
+    ``no_quantization`` keeps the whole tower out of the weight-quantization walk
+    (``group_quantization.py:115``, ``block_scale_quantization.py:95`` — the visitor
+    returns the node unchanged and does not descend), the same way
+    ``CLIPVisionModel`` does. Required once the backbone is quantized: the tower runs
+    fp16 throughout and its forward path assumes fp16 weights, and at 446.6 M params
+    on the 35B it is 0.89 GB — worth spending against a ~19 GB q4f16_1 backbone rather
+    than risking tower parity, which fp16-vs-fp32 alone was already shown to be
+    delicate (see the layer-norm note above).
     """
+
+    no_quantization: bool = True
 
     def __init__(self, config: Qwen3VLVisionConfig):
         self.config = config

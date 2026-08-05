@@ -29,6 +29,10 @@ from mlc_llm.quantization import Quantization
 from .qwen3_5_moe_model import Qwen35MoEConfig, Qwen35MoEForCausalLM
 
 
+HF_LM_PREFIX = "model.language_model"
+HF_VISUAL_PREFIX = "model.visual"
+
+
 def huggingface(model_config: Qwen35MoEConfig, quantization: Quantization) -> ExternMapping:
     model = Qwen35MoEForCausalLM(model_config)
     if quantization is not None:
@@ -41,8 +45,23 @@ def huggingface(model_config: Qwen35MoEConfig, quantization: Quantization) -> Ex
     named_parameters = dict(_named_params)
 
     mapping = ExternMapping()
+    map_text_backbone(mapping, named_parameters, model_config)
+    map_remaining_1to1(mapping, named_parameters)
+    return mapping
 
-    hf = "model.language_model"
+
+def map_text_backbone(
+    mapping: ExternMapping,
+    named_parameters: dict,
+    model_config: Qwen35MoEConfig,
+) -> None:
+    """Per-layer fused mappings for the MoE text backbone.
+
+    Shared with the VL sibling (`qwen3_5_moe_vl_loader`): the text half of the VL
+    checkpoint is byte-identical to the text-only one, so this is imported rather
+    than copied. Only the 1:1 tail differs, by the `visual.` branch.
+    """
+    hf = HF_LM_PREFIX
     layer_types = model_config.layer_types()
 
     for i in range(model_config.num_hidden_layers):
@@ -141,12 +160,28 @@ def huggingface(model_config: Qwen35MoEConfig, quantization: Quantization) -> Ex
                 ),
             )
 
+
+def map_remaining_1to1(
+    mapping: ExternMapping,
+    named_parameters: dict,
+    with_visual: bool = False,
+) -> None:
+    """1:1 mapping with prefix translation for everything not already fused.
+
+    `with_visual=True` additionally routes `visual.*` -> `model.visual.*` and keeps the
+    vision tower out of the RMSNorm +1.0 offset — the tower uses ordinary LayerNorm.
+    """
+
     def _mlc_to_hf(mlc_name: str) -> str:
+        if with_visual and mlc_name.startswith("visual."):
+            return mlc_name.replace("visual.", f"{HF_VISUAL_PREFIX}.", 1)
         if mlc_name.startswith("model."):
-            return mlc_name.replace("model.", f"{hf}.", 1)
+            return mlc_name.replace("model.", f"{HF_LM_PREFIX}.", 1)
         return mlc_name
 
     def _is_rmsnorm_weight(name: str) -> bool:
+        if with_visual and name.startswith("visual."):
+            return False
         return (
             name.endswith("input_layernorm.weight")
             or name.endswith("post_attention_layernorm.weight")
@@ -176,5 +211,3 @@ def huggingface(model_config: Qwen35MoEConfig, quantization: Quantization) -> Ex
                         dtype=mlc_param.dtype,
                     ),
                 )
-
-    return mapping

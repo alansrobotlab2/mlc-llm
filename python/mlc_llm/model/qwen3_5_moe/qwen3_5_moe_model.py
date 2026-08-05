@@ -11,7 +11,7 @@ Qwen35MoESparseMoeBlock and extends the config with MoE + mRoPE fields.
 
 import dataclasses
 import os
-from typing import Any, Dict, List, Optional  # noqa: UP035
+from typing import Any, Dict, List, Optional, Tuple  # noqa: UP035
 
 import numpy as np
 from tvm import relax as R
@@ -32,6 +32,7 @@ from mlc_llm.model.qwen35.qwen35_model import (
 from mlc_llm.nn import PagedKVCache, RopeMode
 from mlc_llm.nn.expert import MixtralExperts
 from mlc_llm.nn.rnn_state import RNNState
+from mlc_llm.op.mrope import MultimodalRotaryEmbedding
 from mlc_llm.support import logging
 
 logger = logging.getLogger(__name__)
@@ -202,12 +203,14 @@ class Qwen35MoEDecoderLayer(nn.Module):
         hidden_states: Tensor,
         paged_kv_cache: PagedKVCache,
         state: RNNState,
+        position_embeddings: Optional[Tuple[Tensor, Tensor]] = None,  # noqa: UP006
         state_io: Optional["_GDNStateIO"] = None,
     ):
         out = self.input_layernorm(hidden_states)
         if self.layer_type == "full_attention":
-            out = self.self_attn(out, paged_kv_cache, self.category_id)
+            out = self.self_attn(out, paged_kv_cache, self.category_id, position_embeddings)
         else:
+            # GDN ignores positions; mRoPE only routes to softmax-attn layers.
             out, state = self.linear_attn.forward(out, state, state_io)
         hidden_states = self._apply_residual(out, residual=hidden_states)
         out = self.post_attention_layernorm(hidden_states)
@@ -220,6 +223,7 @@ class Qwen35MoEDecoderLayer(nn.Module):
         hidden_states: Tensor,
         paged_kv_cache: PagedKVCache,
         state: RNNState,
+        position_embeddings: Optional[Tuple[Tensor, Tensor]] = None,  # noqa: UP006
         state_io: Optional["_GDNStateIO"] = None,
     ):
         """Verify-path variant — scatters per-position GDN state into history slots.
@@ -230,7 +234,7 @@ class Qwen35MoEDecoderLayer(nn.Module):
         """
         out = self.input_layernorm(hidden_states)
         if self.layer_type == "full_attention":
-            out = self.self_attn(out, paged_kv_cache, self.category_id)
+            out = self.self_attn(out, paged_kv_cache, self.category_id, position_embeddings)
         else:
             out, state = self.linear_attn.forward_with_history(out, state, state_io)
         hidden_states = self._apply_residual(out, residual=hidden_states)
@@ -262,16 +266,44 @@ class Qwen35MoEModel(nn.Module):
         self.layers = nn.ModuleList(layers)
         self.norm = nn.RMSNorm(config.hidden_size, -1, config.rms_norm_eps, bias=False)
 
+        # Mirrors Qwen35Model.__init__ (qwen35_model.py:2328). rotary_dim =
+        # head_dim * partial_rotary_factor (35B: 256·0.25 = 64). When
+        # config.mrope_section is None the table is not built and `position_ids` is
+        # ignored — the existing fused-qkv path runs and the shipped text-only lib is
+        # unchanged. Only the VL sibling config sets mrope_section.
+        self.use_mrope = config.mrope_section is not None
+        if self.use_mrope:
+            rotary_dim = int(config.head_dim * config.partial_rotary_factor)
+            self.rotary_emb = MultimodalRotaryEmbedding(
+                head_dim=config.head_dim,
+                theta=float(config.rope_theta),
+                mrope_section=config.mrope_section,
+                rotary_dim=rotary_dim,
+            )
+
+    def _position_embeddings(self, hidden_states: Tensor, position_ids: Optional[Tensor], where: str):
+        if not self.use_mrope:
+            return None
+        assert position_ids is not None, (
+            f"mRoPE build requires position_ids in Qwen35MoEModel.{where}; got None."
+        )
+        cos, sin = self.rotary_emb(hidden_states, position_ids)
+        return (cos, sin)
+
     def forward(
         self,
         inputs: Tensor,
         paged_kv_cache: PagedKVCache,
         state: RNNState,
+        position_ids: Optional[Tensor] = None,
     ):
         hidden_states = inputs
+        position_embeddings = self._position_embeddings(hidden_states, position_ids, "forward")
         state_io = self._maybe_hoist_state_io(state, hidden_states.shape[0])
         for layer in self.layers:
-            hidden_states, state = layer.forward(hidden_states, paged_kv_cache, state, state_io)
+            hidden_states, state = layer.forward(
+                hidden_states, paged_kv_cache, state, position_embeddings, state_io
+            )
         hidden_states = self.norm(hidden_states)
         return hidden_states, state
 
@@ -279,8 +311,10 @@ class Qwen35MoEModel(nn.Module):
         """Hoisted above the layer loop on purpose — see `_GDNStateIO` in qwen35_model.py.
 
         Kept as its own copy rather than shared with `Qwen35Model`: this file's layer stack
-        is `Qwen35MoEDecoderLayer`, and the two models' `forward` signatures already differ
-        (no mRoPE here). `MLC_QWEN35_INPLACE_STATE=0` disables §11, §13 and §14 together.
+        is `Qwen35MoEDecoderLayer`. (The signatures used to differ by mRoPE too; they no
+        longer do — the MoE-VL sibling needs the same `position_ids` thread, so this file
+        now mirrors `Qwen35Model` on that axis as well.)
+        `MLC_QWEN35_INPLACE_STATE=0` disables §11, §13 and §14 together.
         """
         gdn_layers = [l for l in self.layers if l.layer_type != "full_attention"]
         if not gdn_layers or os.environ.get("MLC_QWEN35_INPLACE_STATE", "1") == "0":
@@ -302,12 +336,16 @@ class Qwen35MoEModel(nn.Module):
         inputs: Tensor,
         paged_kv_cache: PagedKVCache,
         state: RNNState,
+        position_ids: Optional[Tensor] = None,
     ):
         hidden_states = inputs
+        position_embeddings = self._position_embeddings(
+            hidden_states, position_ids, "forward_with_history"
+        )
         state_io = self._maybe_hoist_state_io(state, hidden_states.shape[0])
         for layer in self.layers:
             hidden_states, state = layer.forward_with_history(
-                hidden_states, paged_kv_cache, state, state_io
+                hidden_states, paged_kv_cache, state, position_embeddings, state_io
             )
         hidden_states = self.norm(hidden_states)
         return hidden_states, state

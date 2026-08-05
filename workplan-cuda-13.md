@@ -6005,3 +6005,78 @@ sweep says this tile shape is not where it is hiding.
 
 **Across §20 and this session the VL model's ttft has gone 486.65 → 322.19 ms, −33.8%**, with the
 gate at 184/184 at every step and no change to prefill or decode.
+
+---
+
+## 24. Step 0 of the 35B vision project — the tower priced, and §20.8's verdict inverts (2026-08-03)
+
+The `Qwen/Qwen3.6-35B-A3B` checkpoint on disk is multimodal
+(`Qwen3_5MoeForConditionalGeneration`, 333 `model.visual.*` tensors, 446.6 M params) and MLC has been
+compiling it as `qwen3_5_moe_text`, dropping every one of them. Before building the MoE-VL model,
+one question had to be answered: **what does `image_embed` cost on a 27-block / 1152-wide tower?**
+
+### 24.1 The instrument
+
+[scripts/vit_tower_bench.py](scripts/vit_tower_bench.py) — the whole tower, not just its attention
+block. `vit_attn_bench.py` prices the attention span and is pinned to the 0.8B's shape
+(`HEADS=12, HEAD_DIM=64, LAYERS=12`); this builds `Qwen3VLVisualModel` (patch_embed + pos_embed add +
+N blocks + merger — exactly what `image_embed` runs) at either checkpoint's `vision_config`, pushes it
+through the same pass ordering as [pipeline.py:126-165](python/mlc_llm/compiler_pass/pipeline.py#L126-L165),
+and times it end to end on the VM. No model compile, no weights.
+
+**Fidelity bar met.** The 0.8B leg reads **178.94 ms** against §23's measured 172.7 ms — **1.04×**.
+It also materializes **153 weight tensors** on the 0.8B and **333** on the 35B, matching each
+checkpoint's `model.visual.*` count exactly, so the module being timed is the whole tower and not a
+piece of one.
+
+### 24.2 The numbers, at the cat fixture's 2520 patches
+
+| leg | 0.8B | 35B-A3B |
+|---|---:|---:|
+| symbolic + flash (**as shipped**) | **178.94 ms** | — flash cannot run, see §24.3 |
+| symbolic, no flash | 222.12 | **979.18 ms** ← *as the 35B would compile today* |
+| static shapes | 173.70 | **645.53 ms** |
+
+**`image_embed` on the 35B is ~979 ms** — 5.5× the 0.8B's, against a naive 4.9×-by-FLOPs prediction.
+The gap is §24.3.
+
+### 24.3 Flash attention silently does not apply to the 35B tower
+
+[vit_flash_attn.py:209](python/mlc_llm/op/vit_flash_attn.py#L209) `supported(head_dim)` requires
+`head_dim % TX == 0` and `(head_dim // TX) % 4 == 0` with `TX = 16`. The 0.8B tower's head_dim is
+768/12 = **64** and passes. The 35B tower's is 1152/16 = **72** and fails the first condition, so
+`enabled()` returns False and the tower falls back to the three-kernel path — **no flag, no warning,
+and item 0r's −13.5% ttft does not transfer.** The guard is doing exactly what its docstring says it
+is for ("defaulting this ON cannot break a model it was never measured against"), which is why this
+is a missing feature and not a bug. Worth **19.4%** of tower time on the 0.8B (222.12 → 178.94), so
+extending the tile to head_dim 72 is worth roughly **190 ms** here.
+
+### 24.4 ⚠ §20.8's "do not start" on static shape specialization does not transfer
+
+§20.8 refuted static shapes on the 0.8B at 6.5%, and §9 carries it as *"⚠ do not start — 0r subsumes
+it at a better ratio."* **On the 35B tower static shapes are worth 34.1% — 979.18 → 645.53 ms, about
+333 ms.** Reproduced twice, and the 0.8B leg of the same bench still reads the small number
+(178.94 → 173.70, 2.9%), so this is the model differing, not the instrument.
+
+The mechanism is visible in the per-kernel dump: without flash the tower materializes a
+`(16, 2520, 2520)` fp32 score tensor — 406 MB — and `softmax` alone is **4.37 ms × 27 layers ≈ 118 ms**.
+Symbolic `seq_len` makes dlight tile that blind. With flash on the 0.8B there is no such tensor to
+tile, which is why the same knob reads 2.9% there.
+
+This is the standing trap in its exact form — **a ratio measured on one model does not transfer to
+the other** — and it is now the second time it has fired on the VL tower rather than the GDN kernel.
+
+### 24.5 What this means for the project
+
+`image_embed` at ~979 ms makes the tower the dominant ttft term on the 35B by a wide margin (the
+0.8B's split is 172.7 embed / 149.5 prefill). Two levers are already priced and neither needs the
+MoE-VL model to exist first:
+
+| lever | worth | note |
+|---|---:|---|
+| static shape specialization | **~333 ms (−34%)** | §20.8 says don't; §20.8 measured the other model |
+| flash tile for head_dim 72 | ~190 ms (−19%) | port `TX`/`RO` off the fixed-64 assumption |
+
+They overlap — flash removes the score tensor that static specialization is helping dlight tile — so
+they are not additive and the combined figure has to be measured, not summed. **Neither is on the
+critical path to correctness**; both are recorded here so the ttft number is not a surprise later.

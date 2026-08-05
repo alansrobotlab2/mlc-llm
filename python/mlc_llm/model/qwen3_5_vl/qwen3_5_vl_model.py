@@ -94,40 +94,9 @@ class Qwen35VLConfig(Qwen35Config):
 
         # Parse vision_config dict -> Qwen3VLVisionConfig (cached as attribute, NOT
         # a dataclass field — keeps `dataclasses.fields` pure for downstream tools).
-        if self.vision_config is None:
-            raise ValueError("Qwen35VLConfig requires `vision_config`.")
-        vc = self.vision_config
-        # Vision tower runs in fp16 unconditionally. TVM's topi::layer_norm only
-        # supports fp32/fp16 (asserts at compile if asked for bf16); the tower
-        # is small (~8 M params) and fp16 matches HF's autocast convention.
-        # Cast the merger output to the LM dtype on the way out (image_embed).
-        vision_dtype = "float16"
-        if isinstance(vc, dict):
-            self._vision_cfg = Qwen3VLVisionConfig(
-                depth=int(vc.get("depth", 12)),
-                hidden_size=int(vc.get("hidden_size", 768)),
-                intermediate_size=int(vc.get("intermediate_size", 3072)),
-                num_heads=int(vc.get("num_heads", 12)),
-                out_hidden_size=int(vc.get("out_hidden_size", self.hidden_size)),
-                in_channels=int(vc.get("in_channels", 3)),
-                patch_size=int(vc.get("patch_size", 16)),
-                temporal_patch_size=int(vc.get("temporal_patch_size", 2)),
-                spatial_merge_size=int(vc.get("spatial_merge_size", 2)),
-                num_position_embeddings=int(vc.get("num_position_embeddings", 2304)),
-                hidden_act=str(vc.get("hidden_act", "gelu_pytorch_tanh")),
-                rope_theta=float(vc.get("rope_theta", 10000.0)),
-                dtype=vision_dtype,
-            )
-        elif isinstance(vc, Qwen3VLVisionConfig):
-            self._vision_cfg = vc
-        else:
-            raise TypeError(f"vision_config must be a dict or Qwen3VLVisionConfig, got {type(vc)}")
-
-        if self._vision_cfg.out_hidden_size != self.hidden_size:
-            raise ValueError(
-                f"vision_config.out_hidden_size ({self._vision_cfg.out_hidden_size}) must "
-                f"equal text hidden_size ({self.hidden_size}); merger output feeds the LM directly."
-            )
+        # Shared with the MoE-VL sibling; see Qwen3VLVisionConfig.from_hf for the
+        # fp16-tower and out_hidden_size invariants.
+        self._vision_cfg = Qwen3VLVisionConfig.from_hf(self.vision_config, self.hidden_size)
 
         if self.mrope_section is None:
             raise ValueError("Qwen35VLConfig requires `mrope_section` to be set on the text config.")
