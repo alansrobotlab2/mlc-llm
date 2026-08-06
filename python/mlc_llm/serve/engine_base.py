@@ -691,6 +691,105 @@ class MLCEngineBase:
         return self._ffi["reset"]()
 
 
+def compute_mrope_payload(
+    input_data: List[data.Data],  # noqa: UP006
+    config: Dict[str, Any],  # noqa: UP006
+    ftokenize: Callable[[str], List[int]],  # noqa: UP006
+) -> Tuple[Optional[tvm.runtime.Tensor], int]:  # noqa: UP006
+    """Compute the whole-prompt mRoPE positions and delta for a request, at admission.
+
+    A dynamic-resolution vision model (Qwen3-VL) compiles with ``rope_mode = NONE``: the
+    KV cache does not rotate K, so the positions must be handed to the model explicitly,
+    and an image's positions depend on its own resolved patch grid. Returns
+    ``(None, 0)`` for every text model, which is what keeps the text path untouched.
+
+    Positions are computed for the *whole* prompt rather than per chunk. Chunked prefill
+    then just slices columns ``[offset, offset + len)``, so an image span split across two
+    chunks needs no special case (phase10's R-7 retires rather than being worked around).
+
+    ``config`` is the whole ``mlc-chat-config.json`` dict, the same one
+    ``ImageData.from_url`` takes. ``ftokenize`` is used for any ``TextData`` that has not
+    been tokenized yet; it must be the same tokenizer the engine will use in
+    ``Request::FromUntokenized``, or the positions will not line up with the token ids
+    they describe.
+    """
+    # A text model has no vision config and no mrope_section; nothing crosses the boundary.
+    model_config = config.get("model_config", {})
+    if model_config.get("vision_config") is None or model_config.get("mrope_section") is None:
+        return None, 0
+
+    import numpy as np  # pylint: disable=import-outside-toplevel
+
+    from mlc_llm.op.mrope import (  # pylint: disable=import-outside-toplevel
+        VisionPositionMetadata,
+        get_mrope_position_ids,
+    )
+
+    image_token_id = int(model_config["image_token_id"])
+    token_ids: List[int] = []  # noqa: UP006
+    grids: List[Tuple[int, int, int]] = []  # noqa: UP006
+    for item in input_data:
+        if isinstance(item, data.TextData):
+            token_ids.extend(ftokenize(item.text))
+        elif isinstance(item, data.TokenData):
+            token_ids.extend(item.token_ids)
+        elif isinstance(item, data.ImageData):
+            grid_thw = item.grid_thw
+            if grid_thw is None:
+                raise ValueError(
+                    "A vision request reached a dynamic-resolution model with an ImageData "
+                    "that carries no grid_thw; mRoPE positions cannot be derived from "
+                    "embed_size alone."
+                )
+            grids.append(grid_thw)
+            # The engine expands the image to `embed_size` embedding slots, so the id
+            # sequence mRoPE sees must expand it the same way.
+            token_ids.extend([image_token_id] * item.embed_size)
+        else:
+            raise ValueError(f"Unsupported input data {type(item)} for a vision model.")
+
+    if not grids:
+        # A text-only prompt on a VL model still needs positions, since the model takes
+        # them on every prefill entry — but its delta is 0 and the three rows agree.
+        grid_array = None
+    else:
+        grid_array = np.asarray(grids, dtype=np.int64)
+
+    vision_cfg = model_config["vision_config"]
+    meta = VisionPositionMetadata(
+        vision_start_token_id=int(model_config["vision_start_token_id"]),
+        image_token_id=image_token_id,
+        video_token_id=int(model_config["video_token_id"]),
+        spatial_merge_size=int(vision_cfg["spatial_merge_size"]),
+        # Images multiply this by second_per_grid = 0, so it only matters for video.
+        tokens_per_second=float(vision_cfg.get("tokens_per_second", 25.0)),
+    )
+    ids_array = np.asarray([token_ids], dtype=np.int64)
+
+    # mRoPE locates images by `<|vision_start|>` immediately followed by an image token
+    # (HF's rule, mirrored in `_count_vision_items`). A chat template that omits the
+    # marker does not error — it silently yields plain text positions, which decode into
+    # plausible garbage. We know how many images we admitted, so check.
+    starts = np.flatnonzero(ids_array[0] == meta.vision_start_token_id)
+    starts = starts[starts + 1 < ids_array.shape[1]]
+    marked = int(np.sum(ids_array[0][starts + 1] == image_token_id))
+    if marked != len(grids):
+        raise ValueError(
+            f"The prompt marks {marked} image(s) with <|vision_start|> but the request "
+            f"carries {len(grids)}. The conversation template must emit the vision start "
+            "token before each image's pad tokens, or mRoPE will lay the image out as text."
+        )
+
+    position_ids, deltas = get_mrope_position_ids(
+        ids_array,
+        meta,
+        image_grid_thw=grid_array,
+    )
+    # (3, 1, seq) -> (3, seq); the batch axis is the engine's job, not the request's.
+    positions = np.ascontiguousarray(position_ids[:, 0, :], dtype=np.int32)
+    return tvm.runtime.tensor(positions), int(deltas[0, 0])
+
+
 def process_chat_completion_request(
     request: openai_api_protocol.ChatCompletionRequest,
     request_id: str,

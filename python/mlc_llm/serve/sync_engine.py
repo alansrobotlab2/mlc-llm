@@ -20,6 +20,7 @@ from mlc_llm.serve.config import EngineConfig
 from mlc_llm.serve.engine_base import (
     EngineMetrics,
     _check_engine_config,
+    compute_mrope_payload,
     _parse_models,
     _print_engine_mode_logging_msg,
     _process_model_args,
@@ -316,8 +317,15 @@ class SyncMLCEngine:
         """
         if not isinstance(inputs, list):
             inputs = [inputs]
+        mrope_position_ids, mrope_delta = compute_mrope_payload(
+            inputs, self.model_config_dicts[0], self.tokenizer.encode
+        )
         return self._ffi["create_request"](
-            request_id, inputs, generation_config.model_dump_json(by_alias=True)
+            request_id,
+            inputs,
+            generation_config.model_dump_json(by_alias=True),
+            mrope_position_ids,
+            mrope_delta,
         )
 
     def add_request(self, request: Request) -> None:

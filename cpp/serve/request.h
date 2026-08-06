@@ -107,6 +107,18 @@ class Request : public ObjectRef {
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Request, ObjectRef, RequestNode);
 };
 
+/*!
+ * \brief Build a Request from the packed arguments of an engine's "create_request" FFI.
+ * \param args `(id, inputs, generation_cfg_json_str)`, optionally followed by
+ * `(mrope_position_ids, mrope_delta)` for a dynamic-resolution vision model.
+ * \param default_generation_cfg The engine default to fill the unspecified config fields from.
+ * \note The mRoPE pair is trailing and optional rather than required so that every text-only
+ * caller keeps working unchanged — including `SyncMLCEngine.create_request`, which is a public
+ * Python API. tvm-ffi's typed unpacking is strict on arity, so accepting both shapes means
+ * taking the arguments packed.
+ */
+Request RequestFromPackedArgs(ffi::PackedArgs args, const GenerationConfig& default_generation_cfg);
+
 }  // namespace serve
 }  // namespace llm
 }  // namespace mlc

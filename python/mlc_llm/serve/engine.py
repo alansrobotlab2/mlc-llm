@@ -1343,8 +1343,15 @@ class AsyncMLCEngine(engine_base.MLCEngineBase):
         # Create the request with the given id, input data, generation
         # config and the created callback.
         input_data = engine_utils.convert_prompts_to_data(prompt)
+        mrope_position_ids, mrope_delta = engine_base.compute_mrope_payload(
+            input_data, self.model_config_dicts[0], self.tokenizer.encode
+        )
         request = self._ffi["create_request"](
-            request_id, input_data, generation_config.model_dump_json(by_alias=True)
+            request_id,
+            input_data,
+            generation_config.model_dump_json(by_alias=True),
+            mrope_position_ids,
+            mrope_delta,
         )
 
         # Create the unique async request stream of the request.
@@ -1867,8 +1874,15 @@ class MLCEngine(engine_base.MLCEngineBase):
         # Create the request with the given id, input data, generation
         # config and the created callback.
         input_data = engine_utils.convert_prompts_to_data(prompt)
+        mrope_position_ids, mrope_delta = engine_base.compute_mrope_payload(
+            input_data, self.model_config_dicts[0], self.tokenizer.encode
+        )
         request = self._ffi["create_request"](
-            request_id, input_data, generation_config.model_dump_json(by_alias=True)
+            request_id,
+            input_data,
+            generation_config.model_dump_json(by_alias=True),
+            mrope_position_ids,
+            mrope_delta,
         )
 
         # Record the stream in the tracker

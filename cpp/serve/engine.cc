@@ -1080,7 +1080,7 @@ class EngineModule : public ffi::ModuleObj {
   TVM_MODULE_VTABLE_BEGIN("mlc.serve.engine");
   TVM_MODULE_VTABLE_ENTRY("init", &EngineModule::Init);
   TVM_MODULE_VTABLE_ENTRY("add_request", &EngineModule::AddRequest);
-  TVM_MODULE_VTABLE_ENTRY("create_request", &EngineModule::CreateRequest);
+  TVM_MODULE_VTABLE_ENTRY_PACKED("create_request", &EngineModule::CreateRequest);
   TVM_MODULE_VTABLE_ENTRY("abort_request", &EngineModule::Abort);
   TVM_MODULE_VTABLE_ENTRY("step", &EngineModule::Step);
   TVM_MODULE_VTABLE_ENTRY("reset", &EngineModule::Reset);
@@ -1106,12 +1106,12 @@ class EngineModule : public ffi::ModuleObj {
   void AddRequest(Request request) { return GetEngine()->AddRequest(std::move(request)); }
   /*! \brief Redirection to `Engine::AbortRequest`. */
   void Abort(const String& request_id) { return GetEngine()->AbortRequest(request_id); }
-  /*! \brief Create request with given arguments and the engine default generation config. */
-  Request CreateRequest(String id, Array<Data> inputs, String generation_cfg_json_str) {
-    auto config = json::ParseToJSONObject(generation_cfg_json_str);
-    auto gen_config = GenerationConfig::FromJSON(config, default_generation_config_);
-    TVM_FFI_ICHECK(gen_config.IsOk()) << gen_config.UnwrapErr();
-    return Request(std::move(id), std::move(inputs), gen_config.Unwrap());
+  /*!
+   * \brief Create request with given arguments and the engine default generation config.
+   * \sa RequestFromPackedArgs for the accepted argument shapes.
+   */
+  void CreateRequest(ffi::PackedArgs args, ffi::Any* rv) {
+    *rv = RequestFromPackedArgs(args, default_generation_config_);
   }
   /*! \brief Redirection to `Engine::Step`. */
   void Step() { return GetEngine()->Step(); }

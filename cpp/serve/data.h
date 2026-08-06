@@ -151,6 +151,15 @@ class ImageDataNode : public DataNode {
   Tensor image;
   /*! \brief Extra preprocessed inputs. Empty, or {pos_embeds, rotary_cos, rotary_sin}. */
   Array<Tensor> aux;
+  /*!
+   * \brief The `(t, h, w)` patch grid this image resolved to, or empty when `aux` is.
+   *
+   * Carried because `embed_size` alone cannot reconstruct it: mRoPE lays an image out as a
+   * `h/merge × w/merge` block whose height and width advance the H and W position axes
+   * independently, so `h·w = num_patches` is not enough. `get_mrope_position_ids` needs it
+   * at admission, and after preprocessing this is the only place it survives.
+   */
+  IntTuple grid_thw;
   /*! \brief Number of LM token slots this image occupies. */
   int embed_size;
 
@@ -171,7 +180,7 @@ class ImageDataNode : public DataNode {
 class ImageData : public Data {
  public:
   explicit ImageData(Tensor image, int embed_size);
-  explicit ImageData(Tensor image, Array<Tensor> aux, int embed_size);
+  explicit ImageData(Tensor image, Array<Tensor> aux, IntTuple grid_thw, int embed_size);
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(ImageData, Data, ImageDataNode);
 };

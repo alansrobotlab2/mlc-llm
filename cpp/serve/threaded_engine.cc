@@ -236,11 +236,9 @@ class ThreadedEngineImpl : public ThreadedEngine {
     return default_generation_config_.value();
   }
 
-  Request CreateRequest(String id, Array<Data> inputs, String generation_cfg_json_str) const {
-    json::Object config = json::ParseToJSONObject(generation_cfg_json_str);
-    auto gen_config = GenerationConfig::FromJSON(config, GetDefaultGenerationConfig());
-    TVM_FFI_ICHECK(gen_config.IsOk()) << gen_config.UnwrapErr();
-    return Request(std::move(id), std::move(inputs), gen_config.Unwrap());
+  /*! \sa RequestFromPackedArgs for the accepted argument shapes. */
+  void CreateRequest(ffi::PackedArgs args, ffi::Any* rv) const {
+    *rv = RequestFromPackedArgs(args, GetDefaultGenerationConfig());
   }
 
   EngineConfig GetCompleteEngineConfig() const final {
@@ -386,7 +384,7 @@ class ThreadedEngineModule : public ThreadedEngineImpl, public ffi::ModuleObj {
   TVM_MODULE_VTABLE_ENTRY("init_threaded_engine", &ThreadedEngineImpl::InitThreadedEngine);
   TVM_MODULE_VTABLE_ENTRY("reload", &ThreadedEngineImpl::Reload);
   TVM_MODULE_VTABLE_ENTRY("add_request", &ThreadedEngineImpl::AddRequest);
-  TVM_MODULE_VTABLE_ENTRY("create_request", &ThreadedEngineImpl::CreateRequest);
+  TVM_MODULE_VTABLE_ENTRY_PACKED("create_request", &ThreadedEngineImpl::CreateRequest);
   TVM_MODULE_VTABLE_ENTRY("abort_request", &ThreadedEngineImpl::AbortRequest);
   TVM_MODULE_VTABLE_ENTRY("run_background_loop", &ThreadedEngineImpl::RunBackgroundLoop);
   TVM_MODULE_VTABLE_ENTRY("run_background_stream_back_loop",

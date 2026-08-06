@@ -125,12 +125,16 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 /****************** ImageData ******************/
 
 ImageData::ImageData(Tensor image, int embed_size)
-    : ImageData(std::move(image), Array<Tensor>(), embed_size) {}
+    : ImageData(std::move(image), Array<Tensor>(), IntTuple(), embed_size) {}
 
-ImageData::ImageData(Tensor image, Array<Tensor> aux, int embed_size) {
+ImageData::ImageData(Tensor image, Array<Tensor> aux, IntTuple grid_thw, int embed_size) {
+  TVM_FFI_ICHECK(grid_thw.empty() || grid_thw.size() == 3)
+      << "ImageData grid_thw must be empty or (t, h, w), but has " << grid_thw.size()
+      << " entries";
   ObjectPtr<ImageDataNode> n = tvm::ffi::make_object<ImageDataNode>();
   n->image = std::move(image);
   n->aux = std::move(aux);
+  n->grid_thw = std::move(grid_thw);
   n->embed_size = embed_size;
   data_ = std::move(n);
 }
@@ -148,11 +152,12 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](Tensor image, int embed_size) { return ImageData(std::move(image), embed_size); })
       // Dynamic-resolution form: `aux` is {pos_embeds, rotary_cos, rotary_sin}.
       .def("mlc.serve.ImageDataWithAux",
-           [](Tensor image, Array<Tensor> aux, int embed_size) {
-             return ImageData(std::move(image), std::move(aux), embed_size);
+           [](Tensor image, Array<Tensor> aux, IntTuple grid_thw, int embed_size) {
+             return ImageData(std::move(image), std::move(aux), std::move(grid_thw), embed_size);
            })
       .def("mlc.serve.ImageDataGetImage", [](ImageData data) { return data->image; })
       .def("mlc.serve.ImageDataGetAux", [](ImageData data) { return data->aux; })
+      .def("mlc.serve.ImageDataGetGridTHW", [](ImageData data) { return data->grid_thw; })
       .def("mlc.serve.ImageDataGetEmbedSize", [](ImageData data) { return data->embed_size; });
 }
 

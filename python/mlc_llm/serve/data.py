@@ -121,6 +121,10 @@ class ImageData(Data):
         Number of LM token slots this image occupies.
     aux : Optional[Tuple[Tensor, Tensor, Tensor]]
         ``(pos_embeds, rotary_cos, rotary_sin)`` for a dynamic-resolution model.
+    grid_thw : Optional[Tuple[int, int, int]]
+        The ``(t, h, w)`` patch grid the image resolved to. Required alongside ``aux``:
+        mRoPE advances its H and W position axes by the grid's own height and width, which
+        ``embed_size`` does not determine.
     """
 
     def __init__(
@@ -128,6 +132,7 @@ class ImageData(Data):
         image: Tensor,
         embed_size: int,
         aux: Optional[Tuple[Tensor, Tensor, Tensor]] = None,  # noqa: UP006,UP007
+        grid_thw: Optional[Tuple[int, int, int]] = None,  # noqa: UP006,UP007
     ):
         # No Python-side attribute: tvm_ffi's Object uses __slots__, so the old
         # `self.embed_size = embed_size` raised AttributeError on *every*
@@ -136,8 +141,14 @@ class ImageData(Data):
         if aux is None:
             self.__init_handle_by_constructor__(_ffi_api.ImageData, image, embed_size)
         else:
+            if grid_thw is None:
+                raise ValueError("A dynamic-resolution ImageData must carry grid_thw with aux.")
             self.__init_handle_by_constructor__(
-                _ffi_api.ImageDataWithAux, image, list(aux), embed_size
+                _ffi_api.ImageDataWithAux,
+                image,
+                list(aux),
+                [int(dim) for dim in grid_thw],
+                embed_size,
             )
 
     @property
@@ -149,6 +160,14 @@ class ImageData(Data):
     def aux(self) -> List[Tensor]:  # noqa: UP006
         """Preprocessed extras, or an empty list for a fixed-resolution model."""
         return list(_ffi_api.ImageDataGetAux(self))
+
+    @property
+    def grid_thw(self) -> Optional[Tuple[int, int, int]]:  # noqa: UP006,UP007
+        """The ``(t, h, w)`` patch grid, or None for a fixed-resolution model."""
+        dims = list(_ffi_api.ImageDataGetGridTHW(self))
+        if not dims:
+            return None
+        return (int(dims[0]), int(dims[1]), int(dims[2]))
 
     @property
     def embed_size(self) -> int:
@@ -232,6 +251,7 @@ class ImageData(Data):
                 tvm.runtime.tensor(pre.rotary_cos),
                 tvm.runtime.tensor(pre.rotary_sin),
             ),
+            grid_thw=pre.image_grid_thw,
         )
 
     @staticmethod

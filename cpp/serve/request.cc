@@ -8,6 +8,8 @@
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 
+#include "../support/json_parser.h"
+#include "../support/result.h"
 #include "data.h"
 
 namespace mlc {
@@ -70,6 +72,27 @@ Request Request::FromUntokenized(const Request& request, const Tokenizer& tokeni
     return Request(request->id, std::move(inputs), request->generation_cfg,
                    request->mrope_position_ids, request->mrope_delta);
   }
+}
+
+Request RequestFromPackedArgs(ffi::PackedArgs args,
+                              const GenerationConfig& default_generation_cfg) {
+  TVM_FFI_ICHECK(args.size() == 3 || args.size() == 5)
+      << "create_request expects (id, inputs, generation_cfg_json_str), optionally followed by "
+         "(mrope_position_ids, mrope_delta), but got "
+      << args.size() << " arguments";
+
+  Optional<Tensor> mrope_position_ids = std::nullopt;
+  int mrope_delta = 0;
+  if (args.size() == 5) {
+    mrope_position_ids = args[3].cast<Optional<Tensor>>();
+    mrope_delta = args[4].cast<int>();
+  }
+
+  json::Object config = json::ParseToJSONObject(args[2].cast<String>());
+  Result<GenerationConfig> gen_config = GenerationConfig::FromJSON(config, default_generation_cfg);
+  TVM_FFI_ICHECK(gen_config.IsOk()) << gen_config.UnwrapErr();
+  return Request(args[0].cast<String>(), args[1].cast<Array<Data>>(), gen_config.Unwrap(),
+                 std::move(mrope_position_ids), mrope_delta);
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
