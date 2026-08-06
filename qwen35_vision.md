@@ -1,6 +1,6 @@
 # Vision for Qwen3.6-35B-A3B in MLC-LLM — status and handoff
 
-**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`HEAD` (13)
+**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`HEAD` (14)
 **Companion docs:** [workplan-cuda-13.md](workplan-cuda-13.md) §24–§24.9 (measurements and traps),
 [.claude/plans/phase10-vision-input.md](.claude/plans/phase10-vision-input.md) (original design, R-numbers)
 
@@ -45,7 +45,8 @@ serving path is proven exact for one sequence at a time. Concurrency is the open
 | **Serving through the engine** | ✅ **exact** — the engine's own mRoPE positions match HF element for element, and free-running decode reproduces the reference **184/184** (§5.4) |
 | VL chat template | ✅ **B5 done** — `qwen3_5_vl` / `qwen3_5_vl_nothink`, **byte-exact vs HF's `chat_template.jinja`** |
 | Image pixel budget in the config | ✅ **B5** — `min_pixels` / `max_pixels` from `preprocessor_config.json`; a 4K image was losing 8.7× of its grid (§6.14) |
-| Prefix-cache safety across differing mRoPE deltas | ❌ **B4** |
+| Prefix-cache safety across differing mRoPE deltas | ✅ **B4 — the premise does not hold**: multimodal requests never enter the radix tree (§5.2). Safe by construction; the construction is now named |
+| Prefix caching *for* VL requests | ❌ by design — a VL turn reuses nothing and re-prefills the image (2.1 s on the 35B). `qwen3_5_vl` (0.8B) has no cache-prefill entry points at all |
 | Video | ❌ not started |
 
 ### Reproduce the build
@@ -77,6 +78,10 @@ python scripts/vit_tower_parity.py --config 0.8B
 python scripts/vl_teacher_forced_gate.py                       # 35B, defaults
 python scripts/vl_teacher_forced_gate.py --model-dir dist/qwen3_5-0.8B-vl-q0f16 \
   --lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl3.so --cache reference_outputs_vl5.pt
+
+# what the radix cache does with an image                      (B4, §5.2 — needs the 35B)
+python scripts/vl_prefix_cache_probe.py \
+  --model-dir dist/qwen3_6-35B-A3B-vl-q4f16_1 --lib dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so
 
 # the ENGINE's own positions + teacher-forced agreement       (THE gate for serving, §5.4)
 python scripts/vl_engine_parity_gate.py --positions-only      # gate A alone, no GPU, instant
@@ -181,8 +186,8 @@ ranking is not.
 
 | # | | why here |
 |---|---|---|
-| 1 | **§5.2 B4 — prefix-cache delta-keying** ⬅ **START HERE** | the last correctness gate, and invisible under `prefix_cache_mode=disable`; single-sequence serving is now proven exact, concurrency is not |
-| 2 | **§5.4 gate 7 — `mlc_llm serve` the 35B** | unblocked by B5; needs 1 to be meaningful for concurrent clients |
+| 1 | **§5.4 gate 7 — `mlc_llm serve` the 35B** ⬅ **START HERE** | unblocked by B5, and B4 turned out not to be a blocker; the remaining unknown is concurrent *multi-request* behaviour, which only the server exercises |
+| 2 | **§5.2 restore `qwen3_5_vl`'s prefix-cache spec entries** | the 0.8B VL has none, so it caches nothing *and* cannot stand in for the 35B on any cache question. Gated on Stage 5b, which passed. Needs a recompile |
 | 3 | §5.5 video, §5.6 perf | additive, off the correctness path |
 
 ### 5.1 B3: mRoPE through the engine — ✅ **DONE**
@@ -219,32 +224,75 @@ has a VL lib to drive.
 the engine always routes through `batch_prefill` for it
 ([model.cc:375](cpp/serve/model.cc#L375)). `validate.py` already falls back via `_has_fn`.
 
-### 5.2 B4: prefix-cache correctness — treat as a gate, not a detail *(do 3rd)*
+### 5.2 B4: prefix-cache correctness — ✅ **the premise does not hold**
 
-`rope_mode = NONE` means K is stored **pre-rotated**.
+phase10 **R-1/R-2** expected: under radix, two sequences sharing a literal token prefix do not
+share positions if a preceding image gave them different mRoPE deltas, so radix nodes must be
+keyed on the delta as well as the tokens. The image span is written as a run of identical
+`<|image_pad|>` ids, so the worse version of the same bug was also available — two *different*
+pictures at the same resolution keying as the same prefix, and the second request being served
+the first one's pages.
 
-- Pages written by a text-only (NORMAL) build are not reusable by a VL build → bump the
-  cache-version tag so a stale `dist/` cannot be silently mixed (phase10 **R-1/R-2**).
-- Under radix, two sequences sharing a literal token prefix do **not** share positions if a
-  preceding image gave them different mRoPE deltas → key radix nodes on the delta as well as the
-  tokens, or refuse reuse across differing deltas.
+**Neither can happen. Multimodal requests never enter the radix tree at all.**
+[`GetConcatPrefillInputData`](cpp/serve/engine_actions/batch_prefill_base.cc#L540) returns `{}`
+for any input that is not `TokenData`, and `MatchPrefixCache` treats an empty vector as "do not
+insert, do not match". No insert means `HasSequence` stays false, which in turn gates every
+write path (`ExtendSequence`, `RecycleSequence`), so an image-bearing request is never a cache
+node and never matches one.
 
-This is the same bug class as the recurrent-state gating already learned here: **invisible under
-`prefix_cache_mode=disable`, live under the default `radix`.** Gate every VL serving change under
-both.
+Measured on the **35B VL** with `scripts/vl_prefix_cache_probe.py`. The instrument is
+`RequestMetrics::prefill_tokens`, which counts only `TokenData` and is counted *after* the
+matched prefix is popped — so reuse shows up as that number dropping between two identical
+requests, and nothing else does:
+
+| probe | prefill_tokens | |
+|---|---|---|
+| the same **text** ×3 | 31 → **1** → 1 | the cache works on this lib (control) |
+| the same **image** ×3 | 33 → **33** → 33 | zero reuse, ever |
+| image A vs image B, identical token prefix | 33 / 33 | *"a fluffy, snow-dusted Pallas's cat…"* vs *"a colorful, blurry checkerboard pattern"* — no contamination |
+| text again, after the images | → 1 | image traffic does not disturb the text cache |
+
+⚠ **Safe by construction, but the construction is incidental.** Nothing named this as a
+correctness property until now; it reads as a limitation. The obvious performance optimization —
+"cache the image span too" — reopens exactly R-1/R-2 unless the radix key carries image identity
+*and* the mRoPE delta. That reasoning now sits in a comment at the `return {}` itself, which is
+the line someone would change.
+
+**The cost of the safety**: a VL request reuses nothing, so a multi-turn conversation about one
+image re-prefills the whole image span every turn — 2.1 s on the 35B at 630 slots, against 0.03 s
+for a cached text prompt. That is the thing to fix, carefully, if VL throughput matters.
 
 What B3 already settled, so you do not re-derive it: a cache hit's *offset arithmetic* is
 correct — `RequestModelState::num_prefix_cached_tokens` records the popped prefix, and a chunk's
-mRoPE offset is that plus `num_prefilled_tokens`. What is **not** settled is *whether the hit
-should have happened at all*. `vl_serve_smoke.py --repeat 2` passes, but both runs use the same
-image and therefore the same delta — it proves the arithmetic, not the keying. The failing case
-to construct is two requests with **different** images and a shared literal token prefix.
+mRoPE offset is that plus `num_prefilled_tokens`. That code is still live and still correct; it
+is reached by a *text-only* request on a VL build, which does cache normally.
 
-Gate 6 narrows this further: `vl_engine_parity_gate.py` issues 184 requests that each extend the
-previous by one token, and radix and `disable` return **identical** results — same 182/184, same
-two positions, same token ids. So same-image reuse is exact, through 184 hits, including the
-RNN-state reconstruction that `max_history_size = 64` performs on the hybrid path. Every
-remaining doubt is about reuse across *differing* deltas, which is the case still to build.
+The R-1/R-2 half about mixing builds is a separate, still-open concern: `rope_mode = NONE` means
+K is stored **pre-rotated**, so a text-only (NORMAL) lib and a VL config must never be paired.
+They cannot be silently: `require_mrope_positions_` comes from the *config*
+([model.cc:1444](cpp/serve/model.cc#L1444)) while the entry-point arity comes from the *lib*, and
+tvm-ffi's unpacking is strict (§6.12), so either pairing throws rather than producing wrong
+pages. That is a loud failure, not a checked one — a version tag would still be better.
+
+**The 0.8B VL cannot answer this question, and neither could gate 6.** `qwen3_5_vl_model.py`'s
+own docstring lists it as a v1 scope cut: *"No `forward_with_history` / prefix-cache spec
+entries."* `Model::IsCachePrefillSupported()` needs `batch_prefill_with_history` **and**
+`batch_prefill_to_last_hidden_states_with_history` in the lib, and `lib_vl3.so` exports neither —
+so `cache_prefill` is false, no history slots are written, `GetRNNStateAvailableHistory` returns
+0, and `engine.cc`'s rollback callback vetoes **every** reuse. Measured, not inferred:
+`vl_prefix_cache_probe.py` on the 0.8B VL sees a repeated *text* prompt reuse nothing either.
+
+```
+                          batch_prefill_with_history   ..to_last_hidden_states_with_history
+qwen3_5-0.8B-q0f16/lib.so            ✓                              ✓        cache works
+qwen3_5-0.8B-vl/lib_vl3.so           ✗                              ✗        cache INERT
+qwen3_6-35B-A3B-vl/lib_vl.so         ✓                              ✓        cache works
+```
+
+So the platform for B4 is the **35B VL**, and the 0.8B is not a proxy for it. Reintroducing the
+spec entries on `qwen3_5_vl` is now unblocked — the docstring gates them on Stage 5b, which
+passed — and would both restore prefix caching for 0.8B VL deployments and make the cheap model
+usable for this question. That is a build change (recompile), not a serving one.
 
 ### 5.3 B5: chat template and config surface — ✅ **DONE**
 
@@ -306,8 +354,13 @@ same lib on the same query correctly answers that it cannot see a picture, which
    it actually serves, `batch_decode`s. Those are different kernels with different fp16 reduction
    orders, and both flips sit within 0.19 nats of indifferent — where the reference preferred its
    token by ~1.2×. Gate C settles it: free-running, which decodes, reproduces the reference at
-   **both** of those positions and at every other one. Identical results under both prefix-cache
-   modes independently rule out the radix cache and the RNN-state reconstruction.
+   **both** of those positions and at every other one.
+
+   ⚠ **Correction.** The `radix` and `disable` runs agreeing was first read here as ruling out
+   the prefix cache and the RNN-state reconstruction. It does not. The 0.8B VL lib has **no
+   cache-prefill spec entries at all** — a documented v1 scope cut (§5.2) — so on that build the
+   two modes are the same code path and the agreement is a consistency check on the gate, nothing
+   more. Gate 6's positive claims (A and C) are unaffected; only the caching inference was wrong.
 
    ⚠ **Gate C is a strong result here for the reason §6.4 is normally right.** Free-running is
    the wrong instrument when an implementation *does* diverge, because after the first flip
@@ -316,7 +369,9 @@ same lib on the same query correctly answers that it cannot see a picture, which
    over to the 35B and dismiss a 184/184; carry it over to dismiss a 103/250.
 7. **`mlc_llm serve` the 35B VL**, POST an OpenAI request with an `image_url` part, confirm a
    coherent description; then multi-image; then concurrent requests with *different* images —
-   which is where B4's delta-keyed radix either holds or does not. B5 unblocks this: the REST
+   which B4 (§5.2) says is safe because images bypass the radix tree entirely — the server is
+   where that stops being an inference about one process and becomes a measurement. B5 unblocks
+   this: the REST
    server runs on the Python `AsyncMLCEngine`, which goes through `Conversation.as_prompt`, so it
    takes the same path `vl_serve_smoke.py` just exercised. (The C++ `JSONFFIEngine` does **not** —
    its `image_url` branch is llava-shaped, deriving `embed_size` from a fixed `image_size`, and it
@@ -405,10 +460,18 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
     is within ~0.2 nats of indifferent can land either way — that is the whole of gate 6's
     182/184 vs 184/184 gap, and `--free-running` is what tells the two apart. Score a *decode*
     path with a decode-shaped instrument before concluding anything from a 2-token deficit.
-17. **`mode="server"` OOMs at `cudaMalloc` on this box.** It sizes the KV cache off total memory
+17. **`prompt_tokens - prefill_tokens` is not the prefix-cached length on a multimodal request.**
+    `prefill_tokens` counts only `TokenData` inputs (`action_commons.cc` skips anything else), so
+    a 663-token VL prompt reads 33 on a *cold* run — that is the text, not a cache hit. Reuse
+    only shows as `prefill_tokens` **dropping between two identical requests**. Two further
+    traps in the same probe: a request that generated many tokens leaves a recycled sequence too
+    long to satisfy `matched_offset > 0.9 * recycled_length`, so use `max_tokens=1`; and always
+    run a text positive control, because on a lib with no cache-prefill entry points *nothing*
+    is reused and every image result reads as a false negative.
+18. **`mode="server"` OOMs at `cudaMalloc` on this box.** It sizes the KV cache off total memory
     (4013859 tokens on the 0.8B) and unified memory lets it ask for more than it can get. A gate
     that issues one request at a time gains nothing from batch capacity — use `interactive`.
-18. **The B3 scaffolding's assistant prefix was one newline short of HF's.** Its hand-written
+19. **The B3 scaffolding's assistant prefix was one newline short of HF's.** Its hand-written
     `<think>\n\n</think>\n` omits the trailing separator that HF's jinja emits, so the shipped
     template is *more* faithful than the string it replaced — and the 0.8B's greedy answer changes
     ("A cat" → "A snowshoe hare") on that one token. Compare prompts against
@@ -422,7 +485,7 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
 `python/mlc_llm/model/qwen3_5_moe_vl/{__init__,qwen3_5_moe_vl_model,qwen3_5_moe_vl_loader}.py` ·
 `python/mlc_llm/conversation_template/qwen3_5_vl.py` ·
 `scripts/{vit_tower_bench,vit_tower_parity,vl_teacher_forced_gate,vl_serve_smoke,
-vl_engine_parity_gate}.py` ·
+vl_engine_parity_gate,vl_prefix_cache_probe}.py` ·
 `tests/multimodal/{test_mrope_position_ids_vs_hf,test_mrope_payload_marker_check,
 test_vl_chat_template_vs_hf}.py` ·
 `tests/python/conversation_template/test_qwen3_5_vl_template.py`
@@ -470,4 +533,5 @@ tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` const
 | `6b52b73f` | B3 parts 3+4 — sliced per chunk, forwarded into the model; **the 0.8B VL serves an image** |
 | `878b5eb6` | docs — gameplan brought up to date; serving smoke test landed |
 | `83c9a75c` | B5 — VL chat template, byte-exact vs HF; pixel budget surfaced; **an ordinary client request serves** |
-| *HEAD* | gate 6 — **the engine's serving path is exact**: positions element-for-element, free-running 184/184 |
+| `584d4351` | gate 6 — **the engine's serving path is exact**: positions element-for-element, free-running 184/184 |
+| *HEAD* | B4 — images never enter the radix tree, so the delta-keying bug cannot occur; gate 6's caching claim corrected |

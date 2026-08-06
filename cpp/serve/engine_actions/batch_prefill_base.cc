@@ -545,6 +545,23 @@ std::vector<int32_t> BatchPrefillBaseActionObj::GetConcatPrefillInputData(
       tokens.reserve(tokens.size() + token_data->GetLength());
       tokens.insert(tokens.end(), token_data->token_ids.begin(), token_data->token_ids.end());
     } else {
+      // Bailing on non-token input keeps multimodal requests OUT of the prefix cache,
+      // and that is load-bearing for correctness rather than merely a limitation.
+      //
+      // The caller (NewRequestPrefill::MatchPrefixCache) treats an empty vector as "do
+      // not insert, do not match", so an image-bearing request never reaches the radix
+      // tree. If this returned the expanded token ids instead, the whole image span
+      // would key as a run of identical `<|image_pad|>` ids: two *different* pictures
+      // at the same resolution would look like the same prefix, and the second request
+      // would be served the first one's KV pages. For a dynamic-resolution model
+      // (Qwen3-VL) the positions are wrong too — an image ahead of a shared literal
+      // suffix shifts every later mRoPE position by its own delta.
+      //
+      // So before caching an image span, the radix key has to carry image identity and
+      // the mRoPE delta, not just the token ids. Verified by
+      // `scripts/vl_prefix_cache_probe.py`, which measures reuse via
+      // RequestMetrics::prefill_tokens and checks that two different images behind an
+      // identical token prefix still produce different answers.
       return {};
     }
   }
