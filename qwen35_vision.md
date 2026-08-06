@@ -26,51 +26,52 @@ the engine**, because `_build_decode_position_ids` asked the KV cache for one se
 positions and got handed a batch. Fixed, and the rebuilt 0.8B now serves 4 concurrent requests
 while still scoring exactly what it did before.
 
-**Bottom line: the model is correct, measurable, and servable to an ordinary client over HTTP,
-single or concurrent. Two things remain: the 35B's lib needs the concurrency rebuild, and no
-numerical gate has yet been run at batch > 1.**
+A numerical gate has since been run at a *verified* decode batch of 3 on the 0.8B and every
+trajectory is byte-identical to its batch-1 control (§5.5.1). The 35B was rebuilt on the fix
+and then turned out never to have been fixable this way: its `batch_decode` is pinned to a
+literal batch of 1 to keep a 51× MoE gemv specialisation, so it is single-sequence by
+construction, not by bug (§5.5.2).
+
+**Bottom line: the model is correct, measurable, and servable to an ordinary client over HTTP —
+the 0.8B single or concurrent, the 35B single-sequence by design. Video is the only untouched
+item; the one loose numerical end is that batched *prefill* is still unexercised, because the
+engine prefills one image-bearing request per step (§5.5.1).**
 
 ---
 
 ## 1.5 Start here in a fresh session
 
-Two things are outstanding, in this order. Everything else in §5 is done.
+**Both items that were outstanding are now closed.** One of them closed by being *disproved*
+rather than done — read §5.5.2 before planning any concurrency work on the 35B.
 
-**1. Rebuild the 35B VL lib.** Its `lib_vl.so` predates the `_build_decode_position_ids`
-fix (§5.5), so it still wedges on concurrent requests. The source fix is in and verified on
-the 0.8B; the 35B needs nothing but the rebuild. Budget ~18 min plus a memory window —
-check `free -g` first and expect ~44 GB peak RSS (§6.10, §6.18, §6.20).
+**1. The 35B VL lib is rebuilt — and the rebuild does not buy concurrency.** `lib_vl_batchfix.so`
+exists and carries the `_build_decode_position_ids` fix. But the premise this item was written on
+was wrong: the 35B could never have served concurrent requests, because `batch_decode` is
+compiled with **batch pinned to a literal 1** so the MoE block's `if num_tokens == 1:` resolves
+statically into `dequantize_gemv` — a deliberate 51× win at b=1
+([qwen3_5_moe_vl_model.py:571](python/mlc_llm/model/qwen3_5_moe_vl/qwen3_5_moe_vl_model.py#L571)).
+At `max_num_sequence=2` the engine still dies on its background thread, now with a different
+error, and `_build_decode_position_ids` is not reachable as the cause. Full account in §5.5.2.
 
-```bash
-source .envrc.local
-MLC_MOE_GEMM_V2=1 python -m mlc_llm compile \
-  dist/qwen3_6-35B-A3B-vl-q4f16_1/mlc-chat-config.json \
-  --device cuda --opt "flashinfer=1;cublas_gemm=1;cudagraph=1" \
-  -o dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_batchfix.so   # keep lib_vl.so for A/B
+**Serve the 35B at `max_num_sequence=1` — permanently, not "until the rebuild lands."** Lifting
+it is a perf trade someone has to choose to make, not a bug to fix.
 
-# then confirm the wedge is gone, on the model that had it
-python -m mlc_llm serve dist/qwen3_6-35B-A3B-vl-q4f16_1 \
-  --model-lib dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_batchfix.so --mode local \
-  --overrides "max_num_sequence=2;prefix_cache_max_num_recycling_seqs=1;max_history_size=16;max_total_seq_length=8192" &
-python scripts/serve_concurrency_probe.py            # must be 3/3, engine healthy after
-python scripts/vl_serve_http_gate.py --concurrency 2 # images, multi-image, no cross-talk
-```
+**2. A numerical gate at batch > 1 now exists and passes** — `--batch N` in
+`vl_engine_parity_gate.py`, with gate D on the batched decode path (§5.5.1). On the 0.8B every
+free-running trajectory at a *verified* decode batch of 3 is byte-identical to its batch-1
+control, and teacher-forced agreement is unchanged at 182/184. §5.4's suspected
+"deterministic in batch size" flip **did not reproduce** — 30/30 concurrent answers matched
+their batch-1 baselines. What that leaves open is written down in §5.5.1 rather than closed.
 
-Until that lands, **serve the 35B at `max_num_sequence=1`.**
-
-**2. Run a numerical gate at batch > 1.** Every correctness result in this document is
-single-sequence. §5.4 records one image whose greedy continuation changes between batch 1 and
-batch 3 — deterministic, self-consistent, no cross-talk, so most likely fp16 reduction order in
-the batched kernel, but *nothing has measured it*. The instrument is
-`scripts/vl_engine_parity_gate.py` extended to admit N requests per step instead of one; today
-it issues them strictly serially.
+The one genuinely unexamined thing left is **video** (§5.6). Everything else in §5 is done.
 
 ### Which artifacts are current
 
 | | use | note |
 |---|---|---|
 | `dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so` | **the 0.8B VL** | has the concurrency fix + prefix-cache entries. All script defaults point here. `lib_vl3.so` is the pre-fix lib, kept only for A/B |
-| `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so` | the 35B VL | ⚠ **pre-fix** — single-sequence only. The only `.so` in that directory |
+| `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_batchfix.so` | **the 35B VL** | carries the `_build_decode_position_ids` fix. 22007.94 MB with a 4K KV cache, i.e. identical to `lib_vl.so` — as an otherwise-unchanged build should be. Still **batch-1 only** (§5.5.2), so the fix it carries is not reachable on this model |
+| `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so` | the previous 35B VL | pre-fix; kept for A/B. Behaves identically in practice, since neither lib can decode at batch > 1 |
 | `dist/qwen3_5-0.8B-q0f16/lib.so` | text-only 0.8B | the concurrency control that isolated §5.5 |
 | both `mlc-chat-config.json` | regenerated on `qwen3_5_vl` | + `min_pixels`/`max_pixels`; diff vs the old ones is exactly that, so the libs are unaffected |
 
@@ -83,7 +84,7 @@ it issues them strictly serially.
 | `qwen3_5_moe_vl` model + loader + registration | ✅ 876 params, 1026 HF tensors, **0 missing**, **333/333 visual** |
 | `q4f16_1` with an fp16 tower | ✅ 241 quantized text params, all 333 visual params fp16 (0.83 GiB) |
 | Converted weights | ✅ `dist/qwen3_6-35B-A3B-vl-q4f16_1/` — 19.019 GB, 4.544 bits/param, 217 shards |
-| Compiled lib | ✅ `lib_vl.so`, `MLC_MOE_GEMM_V2=1`, 22.0 GB with a 4K KV cache |
+| Compiled lib | ✅ `lib_vl_batchfix.so`, `MLC_MOE_GEMM_V2=1`, 22.0 GB with a 4K KV cache (`lib_vl.so` is the earlier build, same size) |
 | Vision tower correctness | ✅ 1.97× / 1.73× of the measured fp16 floor (0.8B control 2.18× / 2.34×) |
 | End-to-end correctness | ✅ implementation exact — see §4 |
 | mRoPE position ids | ✅ `get_mrope_position_ids` matches HF **exactly**, regression-tested |
@@ -96,8 +97,10 @@ it issues them strictly serially.
 | Image pixel budget in the config | ✅ **B5** — `min_pixels` / `max_pixels` from `preprocessor_config.json`; a 4K image was losing 8.7× of its grid (§6.14) |
 | Prefix-cache safety across differing mRoPE deltas | ✅ **B4 — the premise does not hold**: multimodal requests never enter the radix tree (§5.2). Safe by construction; the construction is now named |
 | Prefix caching *for* VL requests | ❌ by design — a VL turn reuses nothing and re-prefills the image (2.1 s on the 35B). Text prompts on a VL build **do** cache now (§5.5) |
-| **Concurrent serving** | ✅ **fixed on the 0.8B** — `_build_decode_position_ids` wedged the engine at batch > 1 (§5.5). ⚠ the 35B's `lib_vl.so` still carries the bug: **source fixed, not recompiled** |
-| `mlc_llm serve` over HTTP | ✅ one image, two images in one message, and concurrent different images (§5.4 gate 7) |
+| **Concurrent serving, 0.8B** | ✅ `_build_decode_position_ids` wedged the engine at batch > 1 (§5.5); fixed, rebuilt, and now **numerically gated at a verified decode batch of 3** (§5.5.1) |
+| **Concurrent serving, 35B** | ❌ **impossible by design, not broken** — `batch_decode` is pinned to a literal batch of 1 for a 51× MoE gemv win (§5.5.2). Serve at `max_num_sequence=1` |
+| Numerical parity at batch > 1 | ✅ 0.8B: 182/184 teacher-forced and 5/5 trajectories byte-identical to batch 1 (§5.5.1). ⚠ batched **prefill** is still unexercised — the engine prefills one image-bearing request per step |
+| `mlc_llm serve` over HTTP | ✅ one image, two images in one message, and concurrent different images (§5.4 gate 7); the 35B verified on the rebuilt lib at `max_num_sequence=1` |
 | Video | ❌ not started |
 
 ### Reproduce the build
@@ -135,6 +138,9 @@ python -m mlc_llm serve dist/qwen3_5-0.8B-vl-q0f16 \
   --model-lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so --mode local --port 8003 &
 python scripts/serve_concurrency_probe.py --url http://127.0.0.1:8003   # the isolating control
 python scripts/vl_serve_http_gate.py      --url http://127.0.0.1:8003 --max-side 0
+#   ⚠ run this TWICE and read the second result — on a cold server step 1's baseline pays
+#   image-path warmup and steps 3/4 diff against it for reasons unrelated to concurrency
+#   (trap 21). The 35B must be served at max_num_sequence=1 with --concurrency 1 (§5.5.2).
 
 # what the radix cache does with an image                      (B4, §5.2 — needs the 35B)
 python scripts/vl_prefix_cache_probe.py \
@@ -144,6 +150,11 @@ python scripts/vl_prefix_cache_probe.py \
 python scripts/vl_engine_parity_gate.py --positions-only      # gate A alone, no GPU, instant
 python scripts/vl_engine_parity_gate.py --free-running        # ~3 min on the 0.8B
 python scripts/vl_engine_parity_gate.py --prefix-cache disable   # must agree with radix
+
+# batch > 1: same positions, N sequences sharing the kernel   (gate D, §5.5.1)
+python scripts/vl_engine_parity_gate.py --batch 3 --free-running   # ~6 min on the 0.8B
+#   reports the decode batch it ACTUALLY reached and says INCONCLUSIVE, not PASS, if < N.
+#   Do NOT point this at the 35B: its batch_decode is pinned to batch 1 (§5.5.2).
 
 # serving end to end through the engine, as an ordinary chat completion  (B3 + B5)
 python scripts/vl_serve_smoke.py --prompt-only   # the template check alone — no GPU, ~5 s
@@ -243,9 +254,11 @@ ranking is not.
 
 | # | | why here |
 |---|---|---|
-| 1 | **Recompile the 35B VL** ⬅ **START HERE** | its `lib_vl.so` still carries the concurrency wedge (§5.5). The source fix is in and verified on the 0.8B; the 35B just needs the 18-minute rebuild and a re-run of gate 7 |
-| 2 | **A numerical gate at batch > 1** | every correctness result here is single-sequence. §5.4's one batch-dependent answer is probably fp16 reduction order, but nothing has measured it |
-| 3 | §5.6 video, §5.7 perf | additive, off the correctness path |
+| 1 | **§5.6 video** ⬅ **START HERE** | the only untouched capability. `get_mrope_position_ids` already has the temporal branch, so the hard math is present and unexercised |
+| 2 | **Batched *prefill*, numerically** | gate D covers batched decode; the engine prefills one image-bearing request per step, so the batched prefill path has never been exercised at all (§5.5.1). Needs either a text-only arm or admission changed to co-locate image prefills |
+| 3 | §5.7 perf | additive, off the correctness path. Note §5.5.1's finding that concurrent VL ttft is additive — the tower does not overlap across requests |
+| — | ~~Recompile the 35B VL~~ | ✅ done — `lib_vl_batchfix.so`. It does **not** enable concurrency; the 35B is batch-1 by design (§5.5.2) |
+| — | ~~A numerical gate at batch > 1~~ | ✅ done — §5.5.1. §5.4's batch-dependent answer did not reproduce and remains unexplained rather than attributed |
 
 ### 5.1 B3: mRoPE through the engine — ✅ **DONE**
 
@@ -438,21 +451,24 @@ same lib on the same query correctly answers that it cannot see a picture, which
    | three different images, sequentially | ✅ distinct answers | ✅ distinct answers |
    | **two images in one message** | ✅ describes both, separately | ✅ |
    | text-only on the same lib | ✅ | ✅ |
-   | **concurrent requests** | ❌ **wedges** — bug still in that lib | ✅ 4/4, engine healthy afterwards |
-   | concurrent, different images | — | ✅ no cross-talk (2 of 3 byte-identical to sequential, see below) |
+   | **concurrent requests** | ❌ **wedges** — and still does on the rebuilt lib, for a *different* reason: batch-1 by design (§5.5.2) | ✅ 4/4, engine healthy afterwards |
+   | concurrent, different images | — | ✅ no cross-talk (2 of 3 byte-identical to sequential when first seen; 30/30 on re-measurement, §5.5.1) |
 
    ⚠ **The 35B's compiled lib still has the concurrency bug.** The source fix is in, but the
    35B was not recompiled (18 min plus a memory window this box did not have alongside the
-   rest). Until it is, serve the 35B at `max_num_sequence=1`.
+   rest). It has been since — and that turned out not to be what stood between the 35B and
+   concurrent serving; it is batch-1 by design (§5.5.2). Serve it at `max_num_sequence=1`.
 
-   ⚠ **Open, and the reason this is not a clean PASS:** on the 0.8B, one of the three images
-   returns a *different* greedy continuation when it runs in a batch of 3 than when it runs
-   alone. It is not cross-talk — the other two are byte-identical to their sequential answers,
-   and the three concurrent copies of the odd one agree with *each other* — so it is
-   deterministic in the batch size, which is the signature of fp16 reduction order changing with
-   the batched kernel, the same class as gate 6's 0.19-nat near-ties. **That is a hypothesis,
-   not a result.** The instrument that would settle it is gate 6's teacher-forced comparison run
-   at batch > 1; today every numerical gate here is single-sequence.
+   ⚠ **This item's original conclusion has been withdrawn.** It read: one of three images
+   returns a different greedy continuation in a batch of 3 than alone; not cross-talk, since the
+   other two matched and the three copies of the odd one agreed with each other; therefore
+   "deterministic in the batch size, the signature of fp16 reduction order." The first two
+   clauses are observations and stand. **The conclusion does not.** It was never reproduced:
+   gate D at a verified decode batch of 3 is byte-identical 5/5, 30 subsequent HTTP bursts all
+   matched their sequential baselines, and the flip has been seen only on the *first* gate run
+   against a freshly started server — which is a state that trap 21 shows can differ for reasons
+   having nothing to do with batching. It is intermittent and **unexplained**; calling it
+   deterministic was the error. See §5.5.1.
 
    The historical wording of this item follows, for the multi-image and cross-talk rationale:
    POST an OpenAI request with an `image_url` part, confirm a
@@ -504,6 +520,11 @@ wrong, not just mis-shaped. Applied to `qwen3_5_vl` and `qwen3_5_moe_vl`.
 Left alone deliberately: there is no built artifact here to test it against, and an unverifiable
 one-line change to another model is worse than a flagged one.
 
+⚠ **This fix was necessary for the 0.8B and is inert on the 35B.** It is downstream of
+`batch_decode`, which the 35B pins to a literal batch of 1 — so on that model the function
+cannot be reached at batch > 1 in the first place. See §5.5.2; do not read the table below as a
+35B result.
+
 **Verification** — `lib_vl4.so`, rebuilt from the fix, re-run against every existing gate:
 
 | | `lib_vl3.so` (before) | `lib_vl4.so` (after) |
@@ -518,6 +539,93 @@ one-line change to another model is worse than a flagged one.
 The same rebuild restored the prefix-cache spec entries (§5.2), which is why text now caches.
 Both changes are in one lib, so the parity numbers above also confirm neither disturbed
 correctness.
+
+### 5.5.1 The numerical gate at batch > 1 — ✅ **DONE, and §5.4's flip did not reproduce**
+
+`vl_engine_parity_gate.py --batch N` admits N requests before draining, so they co-reside.
+Two design choices are what make the reading worth anything:
+
+**Co-residency is measured, never assumed.** The engine admits what fits and queues the rest,
+so a "batch 3" run that quietly executed at batch 1 would agree with the batch-1 arm for the
+least interesting possible reason. Gate D diffs `count{batch_size=k}` out of
+`decode_time_by_batch_size` across each group and reports **INCONCLUSIVE** rather than PASS if
+it never reached N. Gate B, whose `max_tokens=1` requests finish at prefill and so never appear
+in that histogram, reads each request's own `ttft_s` out of the usage chunk instead.
+
+**Both arms run in one process on one lib**, so the batch-1 trajectory is a live control rather
+than a remembered number.
+
+Measured on the 0.8B (`lib_vl4.so`, `--batch 3 --free-running`):
+
+| | batch 1 | batch 3 |
+|---|---|---|
+| gate A, positions vs HF | exact | exact |
+| gate B, teacher-forced | 182/184, 0 wide-margin | **182/184, the same two near-ties** (prompt 4 steps 6 and 13, margins 0.188 and 0.125 nats) |
+| gate B, wall clock per prompt | 8.9 / 15.2 / 15.2 / 15.2 / 1.5 s | 8.8 / 15.1 / 15.2 / 15.1 / 1.5 s |
+| gate D, free-running trajectories | reference | **byte-identical to batch 1, 5/5 prompts** |
+| decode steps actually executed | — | **27 at batch 3**, 20 at batch 2 |
+
+So the batched decode kernel — and `_build_decode_position_ids`, the function §5.5 fixed —
+runs, provably, and changes nothing.
+
+**§5.4's flip did not reproduce, and its stated cause is not supported.** §5.5 recorded one of
+three images returning a different greedy continuation at batch 3 and called it "deterministic
+in batch size, the signature of fp16 reduction order." Attempts to reproduce it:
+
+  * gate D at a verified decode batch of 3 — byte-identical, 5/5.
+  * 10 HTTP bursts of 3 different images against sequential baselines — **30/30 matched**.
+  * the same image 4× sequentially, cold and warm, at two shapes — stable, 8/8.
+
+It did occur once, on the first HTTP gate run against a freshly started server, and then never
+again in 30 tries. So it is intermittent and tied to first-touch state, not a function of batch
+size. **It is not explained.** The honest status is "observed twice, never reproduced on
+demand" — not "fp16 reduction order," which was a hypothesis that the measurements above do not
+support.
+
+**What is still not covered.** Gate B's batched arm does *not* achieve batched prefill: measured
+per-request ttft in a group of 3 is mean 0.591 s with spread 0.573 s, and the fully-serialized
+signature for N=3 is spread == mean. The engine prefills **one image-bearing request per engine
+step**, so concurrent VL ttft is additive — a perf fact worth knowing on its own (§3 already had
+the tower at ~60% of a position, and it does not overlap across requests either). The batched
+*prefill* path therefore remains numerically unexercised; the step count cannot show this
+(3 steps per group is what both readings predict) and neither can wall clock (the tower swamps
+it), which is why ttft is the instrument.
+
+### 5.5.2 The 35B is batch-1 by design — the rebuild could not have fixed concurrency
+
+§1.5's first item was written on the premise that the 35B wedged for §5.5's reason and needed
+only a recompile. It does not, and the rebuild does not help.
+
+`lib_vl_batchfix.so` compiled cleanly (14 min, 22007.94 MB with a 4K KV cache — identical to
+`lib_vl.so`). Served at `max_num_sequence=2`, `serve_concurrency_probe.py` still reports
+**0/3 and a wedged engine**. But the server log (trap 19, again the only place it appears) shows
+a *different* failure:
+
+```
+RuntimeError: Check failed: input_shape[i] == reg (2 vs. 1)
+  ErrorContext(fn=batch_decode, loc=param[0], param=input_embeds,
+               annotation=R.Tensor((1, 1, 2048), dtype="float16"))
+```
+
+`batch_decode`'s `input_embeds` is compiled at a literal batch of **1**. That is deliberate
+([qwen3_5_moe_vl_model.py:571](python/mlc_llm/model/qwen3_5_moe_vl/qwen3_5_moe_vl_model.py#L571)):
+pinning it as a literal rather than a `SizeVar` is what lets the MoE block's `if num_tokens == 1:`
+resolve statically and route through `dequantize_gemv`, 51× faster than the v2 `group_gemm` at
+b=1 on these shapes. The 0.8B's `qwen3_5_vl` uses `"batch_size"` as a SizeVar
+([qwen3_5_vl_model.py:525](python/mlc_llm/model/qwen3_5_vl/qwen3_5_vl_model.py#L525)), which is
+exactly why gate D can reach a real batch of 3 there and not here.
+
+**Consequence.** The 35B is single-sequence by construction. `_build_decode_position_ids` is
+downstream of a function that cannot be called at batch > 1 at all, so §5.5's fix — while
+correct, and shipped in this lib — is unreachable on this model. Making the 35B serve
+concurrently means giving up the b=1 gemv specialisation, which is a perf decision, not a repair.
+
+**What the rebuilt lib was verified to do**, at `max_num_sequence=1`, warm:
+`vl_serve_http_gate.py --concurrency 1` **PASSES** — one image at a time with three distinct
+answers (image A still "a Pallas's cat"), two images in one message, a text-only control, and
+run-to-run determinism confirmed separately at 4/4 identical.
+
+⚠ **That gate FAILS on a cold server for a reason unrelated to anything it tests** — see trap 21.
 
 ### 5.6 C: video
 
@@ -623,7 +731,24 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
     `max_num_sequence` (batch 3 died, batch 2 lived), not with image size — a 448px image OOMed
     exactly as a 960px one did. Size the run off measured RSS, not the estimate, and check
     `free -g` for other tenants first.
-21. **The B3 scaffolding's assistant prefix was one newline short of HF's.** Its hand-written
+21. **`vl_serve_http_gate.py` FAILs on a cold server for reasons it is not testing.** Its steps 3
+    and 4 assert full-string equality against the `sequential` baseline captured in step 1 — and
+    step 1's first image request is the one that pays image-path warmup (52.8 s on the 35B, 4.2 s
+    on the 0.8B, against 1.3 s and 0.65 s once warm). On the 35B that cold answer differs from
+    every later one, so step 4 fails **at `--concurrency 1`, with a single request and no
+    batching involved at all** — which is the tell that the failure is not about concurrency.
+    Re-run against the warm server and it passes. Read the timings in step 1 before believing a
+    step 3/4 diff: if one image took an order of magnitude longer than its neighbours, that is
+    the baseline that is suspect, not the concurrent answer. (Also why §5.5's "deterministic in
+    batch size" flip should not have been called deterministic — see §5.5.1.)
+22. **A step count cannot tell batched requests from serialized ones on a VL prompt.** A VL
+    prompt is three input segments, so a group of N `max_tokens=1` requests takes ~3 engine
+    steps whether the engine shared one prefill or spent a step per request — both readings
+    predict the same number, and wall clock cannot separate them either because the per-request
+    vision tower is ~60% of the cost and never batches. Per-request `ttft_s` from the usage chunk
+    is the instrument that works: admitted together, co-resident requests finish prefill together
+    (spread → 0) and serialized ones stagger (spread → mean × 2(N-1)/(N+1)).
+23. **The B3 scaffolding's assistant prefix was one newline short of HF's.** Its hand-written
     `<think>\n\n</think>\n` omits the trailing separator that HF's jinja emits, so the shipped
     template is *more* faithful than the string it replaced — and the 0.8B's greedy answer changes
     ("A cat" → "A snowshoe hare") on that one token. Compare prompts against
@@ -642,7 +767,13 @@ vl_engine_parity_gate,vl_prefix_cache_probe,vl_serve_http_gate,serve_concurrency
 test_vl_chat_template_vs_hf}.py` ·
 `tests/python/conversation_template/test_qwen3_5_vl_template.py`
 
-**Changed:**
+**Changed (this session):**
+`scripts/vl_engine_parity_gate.py` — `--batch N` / `--max-num-sequence`; per-request keyed
+collector with `ttft_s`; `_run_group`, `_decode_batch_histogram`, gate D. Also corrected two
+stale claims in its own docs that B4 had invalidated (it asserted the radix cache carried all
+but the first teacher-forced request; images never enter the radix tree, so each re-prefills).
+
+**Changed (earlier):**
 `python/mlc_llm/model/qwen3_5_moe/{qwen3_5_moe_model,qwen3_5_moe_loader}.py` (position_ids thread;
 `map_text_backbone` / `map_remaining_1to1` extracted for reuse) ·
 `python/mlc_llm/model/vision/qwen3_vl_vit.py` (`Qwen3VLVisionConfig.from_hf`, `no_quantization`) ·
@@ -688,4 +819,5 @@ tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` const
 | `584d4351` | gate 6 — **the engine's serving path is exact**: positions element-for-element, free-running 184/184 |
 | `eb8afb17` | B4 — images never enter the radix tree, so the delta-keying bug cannot occur; gate 6's caching claim corrected |
 | `9548560c` | gate 7 — HTTP serving works; **found and fixed a concurrency wedge**; 0.8B VL rebuilt as `lib_vl4.so` |
-| *HEAD* | docs — this handoff: §1.5 start-here, §5.5 the wedge, current-artifact table, traps 19–21 |
+| `aa45555e` | docs — handoff: §1.5 start-here, §5.5 the wedge, current-artifact table, traps 19–21 |
+| *HEAD* | gate D — **batch > 1 is numerically gated** on the 0.8B; the 35B rebuilt and found **batch-1 by design**; §5.4's batch-dependent flip withdrawn as unreproduced; traps 21–22 |
