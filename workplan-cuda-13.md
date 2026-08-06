@@ -6124,3 +6124,51 @@ model:
 **What the 184/184 rerun did establish:** the 0.8B VL gate still passes (margin verdict PASS at
 τ=2.0) with the `validate.py` changes in place, so `_vl_preproc_kwargs`, `--vl5-cache` and the
 `_load_hf_vl` fp8 route are regression-clean.
+
+### 24.7 The tower gate lands — and §24.6's "rotary layout difference" was a harness bug
+
+§24.6 recorded the withdrawn tower-only gate and localized its control failure to the
+vision rotary. That localization was correct about *where* and wrong about *what*:
+there is no layout difference. Diffed piece by piece against HF's own derivation, our
+`_rot_pos_emb` is **exact** —
+
+| piece | ours vs HF |
+|---|---|
+| `pos_ids` (spatial-merge block reorder) | identical |
+| `inv_freq` | 0.0 |
+| `rope = freqs[pos_ids]` | 0.0 |
+| `cos` | 5.96e-08 (fp32 eps) |
+
+which retires the standing *"Stage 5b TODO: verify bit-exact vs `visual.rot_pos_emb`
+before pinning"* in `qwen3_5_vl_image.py` — it is now verified.
+
+**The actual bug was `torch.device("meta")` + `to_empty()`.** `inv_freq` on
+`Qwen3_5MoeVisionRotaryEmbedding` is registered `persistent=False`, so it is not in the
+state_dict and `load_state_dict` never restores it. The reference tower was rotating by
+uninitialized memory. Constructing normally fixed it and moved the control from
+`rel_max` 86.7 to 2.99. **A non-persistent buffer plus `to_empty()` is silent — nothing
+reports missing, because as far as `load_state_dict` is concerned nothing is missing.**
+
+**The bar had to be measured, not chosen.** Our tower runs fp16 and the reference fp32,
+and the tower's own fp32→fp16 movement is already `rel_mean` 0.0060 on the 0.8B — a
+fixed 1e-2 `rel_max` bar sits *below* the precision floor and can never pass however
+correct the code is. The gate now runs HF twice and compares against the measured
+floor. It also gates on `rel_mean` and `rel_p99.9` rather than `rel_max`: max over
+645k elements is one order statistic and moved 1.29 → 0.93 purely by running the
+reference on CUDA instead of CPU. Same discipline as measuring a copy at the target
+size before rooflining a kernel.
+
+**Result — [scripts/vit_tower_parity.py](scripts/vit_tower_parity.py), ~4 GB, no model compile:**
+
+| | rel_mean | rel_p99.9 | ratio vs floor |
+|---|---:|---:|---|
+| 0.8B (control, known-good) | 0.013198 | 0.30968 | 2.18× / 2.34× ✅ |
+| **35B-A3B** | 0.013492 | 0.39812 | **1.97× / 1.73× ✅** |
+
+**The 35B's 27-block / 1152-wide / head_dim-72 tower is correct**, and tracks its
+reference slightly more tightly than the 0.8B does. Run the reference on GPU
+(`--hf-device`, the default): 27 fp32 blocks at 2520 tokens on CPU exceeds 30 minutes.
+
+This does **not** close the end-to-end 35B gate — the backbone, mRoPE and the loader
+are still ungated on that model, and that still wants the fp8 reference leg of §6.1.
+It does mean the piece with no prior coverage at all now has some.
