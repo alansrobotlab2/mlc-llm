@@ -53,6 +53,29 @@ class RequestNode : public Object {
    * top_p, repetition_penalty, max_gen_len, etc.
    */
   GenerationConfig generation_cfg;
+  /*!
+   * \brief mRoPE positions for the whole prompt, shape `(3, prompt_tokens)` int32.
+   *
+   * Set only for dynamic-resolution vision models (Qwen3-VL), whose compiled spec
+   * takes `position_ids (3, 1, seq_len)` on every prefill entry. Undefined for text
+   * models, where the KV cache rotates K itself and no positions cross the boundary.
+   *
+   * Computed once at admission by `mlc_llm.op.mrope.get_mrope_position_ids`, which is
+   * verified against HF's `get_rope_index` exactly (tests/multimodal/
+   * test_mrope_position_ids_vs_hf.py). Carried whole rather than derived
+   * incrementally so that chunked prefill is correct by construction: a chunk covering
+   * `[offset, offset+len)` slices the same columns, and an image span split across
+   * chunks needs no special case.
+   */
+  Optional<Tensor> mrope_position_ids;
+  /*!
+   * \brief The per-sequence mRoPE delta, i.e. `max(position) + 1 - prompt_tokens`.
+   *
+   * Decode has one token at one position, so the three rows collapse to
+   * `cache_position + delta`; see `_build_decode_position_ids` in the model. Zero for
+   * a text-only prompt, which is what makes a VL lib serve text requests unchanged.
+   */
+  int mrope_delta = 0;
   /*! \brief Backward reference to the request state. */
   Object* rstate = nullptr;
 
@@ -69,7 +92,8 @@ class RequestNode : public Object {
 
 class Request : public ObjectRef {
  public:
-  explicit Request(String id, Array<Data> inputs, GenerationConfig generation_cfg);
+  explicit Request(String id, Array<Data> inputs, GenerationConfig generation_cfg,
+                   Optional<Tensor> mrope_position_ids = std::nullopt, int mrope_delta = 0);
 
   /*!
    * \brief Return a request object with all text data tokenized,

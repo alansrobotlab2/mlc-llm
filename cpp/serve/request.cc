@@ -18,7 +18,8 @@ namespace serve {
 
 TVM_FFI_STATIC_INIT_BLOCK() { RequestNode::RegisterReflection(); }
 
-Request::Request(String id, Array<Data> inputs, GenerationConfig generation_cfg) {
+Request::Request(String id, Array<Data> inputs, GenerationConfig generation_cfg,
+                 Optional<Tensor> mrope_position_ids, int mrope_delta) {
   if (generation_cfg->debug_config.special_request == SpecialRequestKind::kNone) {
     TVM_FFI_ICHECK(!inputs.empty()) << "No input data is given.";
   }
@@ -41,6 +42,8 @@ Request::Request(String id, Array<Data> inputs, GenerationConfig generation_cfg)
   n->inputs = std::move(inputs);
   n->prompt_tokens = prompt_tokens;
   n->generation_cfg = std::move(generation_cfg);
+  n->mrope_position_ids = std::move(mrope_position_ids);
+  n->mrope_delta = mrope_delta;
   data_ = std::move(n);
 }
 
@@ -64,7 +67,8 @@ Request Request::FromUntokenized(const Request& request, const Tokenizer& tokeni
     TVM_FFI_ICHECK_NE(request->prompt_tokens, -1);
     return request;
   } else {
-    return Request(request->id, std::move(inputs), request->generation_cfg);
+    return Request(request->id, std::move(inputs), request->generation_cfg,
+                   request->mrope_position_ids, request->mrope_delta);
   }
 }
 
