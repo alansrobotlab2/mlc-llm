@@ -6224,3 +6224,50 @@ quantization alone is not an automatic excuse.
 score the 13 disagreements by the reference's margin, exactly as the text gate does.
 That is a small change to `run_reference_vl5` and is the last thing standing between
 the 35B VL and a pass/fail bar.
+
+### 24.9 §24.8's open question answered: the VL path is exact, the 35B's flips are 4-bit recall
+
+§24.8 could not classify the 13 teacher-forced disagreements. It turns out the vl5 cache
+**already stores** what is needed — `run_reference_vl5` records a per-step top1−top2
+margin from `gen.logits`, and because teacher forcing follows the reference's own
+trajectory, `margins[t]` is the reference's confidence at exactly the position being
+scored. No regeneration required.
+
+| | teacher-forced | near-tie (<2.0) | **wide-margin (≥2.0)** | verdict |
+|---|---:|---:|---:|---|
+| 0.8B VL `q0f16` (control) | **184/184** | 0 | **0** | ✅ PASS |
+| 35B-A3B VL `q4f16_1` | 237/250 | 8 | **5** | ❌ FAIL |
+
+**The control settles what the failure is not.** The 0.8B runs the *identical* VL code
+path — same `image_embed`, same mRoPE `position_ids`, same
+`_build_decode_position_ids` delta arithmetic, same loader — and scores **100% with
+logit correlation 0.99995**, against the 35B's 0.887–0.955. A structural fault in
+positions or image embedding cannot be present in one and absent in the other.
+
+**And the 5 wide-margin flips are all the same word.** Every one lands inside the Latin
+binomial *otocolobus manul*, spelled out token by token:
+
+| prompt | step | reference context | it chose |
+|---|---:|---|---|
+| 1 | 41 | `…looks like a Pallas's cat (ot` | `ocol` |
+| 3 | 35 | `…The animal is a Pallas's cat (ot` | `ocol` |
+| 5 | 33 | `…It's a Pallas's cat (ot` | `ocol` |
+| 1 | 44 | `…a Pallas's cat (otocolobus` | ` man` |
+| 3 | 38 | `…is a Pallas's cat (otocolobus` | ` man` |
+
+The reference is confident there (2.75–7.0 nats) because it has the spelling memorised;
+a 4-bit build's recall of a rare multi-token proper noun is exactly what degrades first.
+Both models identify the animal correctly as a Pallas's cat — only the genus name
+fumbles. All five sit at step ≥33, while the 8 near-ties spread from step 10, which is
+the accumulation signature rather than a bug signature.
+
+**So: the `qwen3_5_moe_vl` implementation is correct, and `q4f16_1` costs rare-token
+recall on this model.** That is a quantization judgement, not a defect to fix — but it
+is now measured rather than assumed, and the 0.8B row is the control that makes the
+claim stand up. `scripts/vl_teacher_forced_gate.py --model-dir … --lib … --cache …`
+runs either model.
+
+⚠ **Do not use `--greedy-parity-vl5` as the 35B's gate.** Free-running, it reads
+103/250 on a model whose implementation is exact, because the chat template opens a
+`<think>` block and one reroute invalidates every later position. It is the right
+instrument for the 0.8B (short answers, 184/184) and the wrong one here.

@@ -33,10 +33,17 @@ from tvm.contrib import tvmjs
 from tvm.runtime import ShapeTuple
 from PIL import Image
 
-D = "dist/qwen3_6-35B-A3B-vl-q4f16_1"
-cache = torch.load("reference_outputs_vl5_35b.pt", weights_only=False)
+import argparse
+_ap = argparse.ArgumentParser()
+_ap.add_argument("--model-dir", default="dist/qwen3_6-35B-A3B-vl-q4f16_1")
+_ap.add_argument("--lib", default=None, help="defaults to <model-dir>/lib_vl.so")
+_ap.add_argument("--cache", default="reference_outputs_vl5_35b.pt")
+_cli = _ap.parse_args()
+D = _cli.model_dir
+cache = torch.load(_cli.cache, weights_only=False)
+print(f"[gate] model={D}\n[gate] cache={_cli.cache}")
 dev = tvm.device("cuda:0")
-vm = relax.VirtualMachine(tvm.runtime.load_module(f"{D}/lib_vl.so"), device=dev)
+vm = relax.VirtualMachine(tvm.runtime.load_module(_cli.lib or f"{D}/lib_vl.so"), device=dev)
 mod = vm.module
 meta = json.loads(mod["_metadata"]())
 params_map, _ = tvmjs.load_tensor_cache(D, dev)
@@ -65,7 +72,14 @@ kv_rm = tvm.get_global_func("vm.builtin.kv_state_remove_sequence")
 kv_begin = tvm.get_global_func("vm.builtin.kv_state_begin_forward")
 kv_end = tvm.get_global_func("vm.builtin.kv_state_end_forward")
 
+try:
+    mod["prefill"]; HAS_DENSE = True
+except AttributeError:
+    HAS_DENSE = False   # MoE VL lib is batch-only (model.cc:350)
+print(f"[gate] single-sequence prefill/decode present: {HAS_DENSE}")
 TOTALS = [0, 0]
+DISAGREE = []
+TAU = 2.0
 print(f"\n{'prompt':>7}{'top1 agree':>12}{'ref rank of ours':>19}{'logit corr':>12}{'margin':>9}{'teacher-forced':>14}")
 for i, p in enumerate(cache["prompts"]):
     ids = np.asarray(p["input_ids"][0]); L = len(ids)
@@ -78,9 +92,12 @@ for i, p in enumerate(cache["prompts"]):
     rs = mod["create_rnn_state"](ShapeTuple([1]), ShapeTuple([1]))
     kv_add(kv, 0); kv_add(rs, 0)
     kv_begin(kv, ShapeTuple([0]), ShapeTuple([L])); kv_begin(rs, ShapeTuple([0]), ShapeTuple([L]))
-    logits, kv, rs = mod["batch_prefill"](emb_d,
-        tvm.runtime.tensor(np.asarray(p["rope_position_ids"], dtype=np.int32), device=dev),
-        tvm.runtime.tensor(np.array([L-1], dtype=np.int32), device=dev), kv, rs, params)
+    pos_d = tvm.runtime.tensor(np.asarray(p["rope_position_ids"], dtype=np.int32), device=dev)
+    if HAS_DENSE:
+        logits, kv, rs = mod["prefill"](emb_d, pos_d, kv, rs, params)
+    else:
+        logits, kv, rs = mod["batch_prefill"](emb_d, pos_d,
+            tvm.runtime.tensor(np.array([L-1], dtype=np.int32), device=dev), kv, rs, params)
     kv_end(kv); kv_end(rs)
     ours = np.asarray(logits.numpy()).reshape(-1).astype(np.float32)
     ref = np.asarray(p["prefill_logits_last"], dtype=np.float32).reshape(-1)
@@ -93,17 +110,27 @@ for i, p in enumerate(cache["prompts"]):
     # Free-running makes everything after the first flip unscoreable, which is why
     # the 103/250 number cannot separate a bug from a coin-flip at step 25.
     ref_toks = list(p["generated_token_ids"])
+    # The cache already stores the reference's per-step top1-top2 margin in nats,
+    # taken from its own greedy trajectory. Teacher forcing follows exactly that
+    # trajectory, so margins[t] is the reference's confidence at the same position we
+    # are scoring — which is what separates a near-tie from a regression (§16.1).
+    ref_margins = list(p.get("margins", []))
     agree = 1 if o_top == r_top else 0
+    if o_top != r_top:
+        DISAGREE.append((i + 1, 0, margin))
     deltas = tvm.runtime.tensor(np.asarray(p["rope_deltas"], dtype=np.int32), device=dev)
     reshape = tvm.get_global_func("vm.builtin.reshape")
     for step in range(len(ref_toks) - 1):
         kv_begin(kv, ShapeTuple([0]), ShapeTuple([1])); kv_begin(rs, ShapeTuple([0]), ShapeTuple([1]))
         te1 = mod["embed"](tvm.runtime.tensor(np.array([ref_toks[step]], dtype=np.int32), device=dev), params)
         te1 = reshape(te1, ShapeTuple([1, 1, te1.shape[-1]]))
-        lg, kv, rs = mod["batch_decode"](te1, deltas, kv, rs, params)
+        lg, kv, rs = mod["decode" if HAS_DENSE else "batch_decode"](te1, deltas, kv, rs, params)
         kv_end(kv); kv_end(rs)
         if int(np.asarray(lg.numpy()).reshape(-1).argmax()) == ref_toks[step + 1]:
             agree += 1
+        else:
+            m = ref_margins[step + 1] if step + 1 < len(ref_margins) else float("nan")
+            DISAGREE.append((i + 1, step + 1, m))
     tot = len(ref_toks)
     print(f"{i+1:>7}{('YES' if o_top==r_top else 'no'):>12}{rank:>19}{corr:>12.5f}{margin:>9.3f}"
           f"{f'{agree}/{tot}':>14}")
@@ -111,3 +138,18 @@ for i, p in enumerate(cache["prompts"]):
     TOTALS[0] += agree; TOTALS[1] += tot
 
 print(f"\nTEACHER-FORCED AGREEMENT: {TOTALS[0]}/{TOTALS[1]}  ({100*TOTALS[0]/TOTALS[1]:.1f}%)")
+
+# Margin verdict. A disagreement where the reference itself barely preferred its token
+# is not a defect; one where it was confident is. tau=2.0 nats means the reference's
+# top-1 was ~7.4x more likely than its runner-up.
+wide = [d for d in DISAGREE if not np.isnan(d[2]) and d[2] >= TAU]
+near = [d for d in DISAGREE if not np.isnan(d[2]) and d[2] < TAU]
+print(f"\n{len(DISAGREE)} disagreement(s): {len(near)} near-tie (< {TAU} nats), "
+      f"{len(wide)} wide-margin (>= {TAU})")
+for pi, st, m in sorted(DISAGREE, key=lambda d: -d[2] if not np.isnan(d[2]) else 0):
+    tag = "WIDE" if (not np.isnan(m) and m >= TAU) else "near-tie"
+    print(f"    prompt {pi} step {st:>2}: reference margin {m:6.3f} nats  [{tag}]")
+print()
+print(("PASS" if not wide else "FAIL")
+      + f": {len(wide)} wide-margin divergence(s) at tau={TAU}")
+sys.exit(0 if not wide else 1)
