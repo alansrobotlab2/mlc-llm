@@ -852,6 +852,16 @@ def check_layer(ref: np.ndarray, mlc: np.ndarray, layer_idx: int, layer_type: st
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+def _has_fn(mod, name: str) -> bool:
+    """Whether a compiled lib exposes `name`. The dense and MoE VL specs differ:
+    the MoE hybrid path is batch-only and ships no single-sequence prefill/decode."""
+    try:
+        mod[name]
+        return True
+    except AttributeError:
+        return False
+
+
 def _load_vl_pos_embed_weight(model_id: str) -> np.ndarray:
     """Read visual.pos_embed.weight directly from the HF safetensors.
 
@@ -1344,7 +1354,22 @@ def run_greedy_parity_vl5(args: argparse.Namespace) -> None:
         kv_begin(rnn_state, ShapeTuple([0]), ShapeTuple([seq_len]))
         pos_ids_d = tvm.runtime.tensor(np.asarray(rope_position_ids, dtype=np.int32), device=dev)
         mrope_deltas_d = tvm.runtime.tensor(np.asarray(rope_deltas, dtype=np.int32), device=dev)
-        logits, kv_cache, rnn_state = mod["prefill"](full_embed_d, pos_ids_d, kv_cache, rnn_state, params)
+        # The MoE (35B-A3B) VL lib has no single-sequence `prefill`/`decode`: the
+        # hybrid path is batch-only by construction, and the engine always routes
+        # through batch_prefill for it (cpp/serve/model.cc:350). Fall back to the
+        # batch entries with one sequence rather than adding compile surface to the
+        # spec purely for this driver.
+        if _has_fn(mod, "prefill"):
+            logits, kv_cache, rnn_state = mod["prefill"](
+                full_embed_d, pos_ids_d, kv_cache, rnn_state, params
+            )
+        else:
+            logit_pos_d = tvm.runtime.tensor(
+                np.array([seq_len - 1], dtype=np.int32), device=dev
+            )
+            logits, kv_cache, rnn_state = mod["batch_prefill"](
+                full_embed_d, pos_ids_d, logit_pos_d, kv_cache, rnn_state, params
+            )
         kv_end(kv_cache)
         kv_end(rnn_state)
         logits_np = logits.numpy()
@@ -1365,7 +1390,8 @@ def run_greedy_parity_vl5(args: argparse.Namespace) -> None:
                 tok_embed = tvm.get_global_func("vm.builtin.reshape")(
                     tok_embed, ShapeTuple([1, 1, tok_embed.shape[-1]])
                 )
-            logits, kv_cache, rnn_state = mod["decode"](
+            _decode_fn = "decode" if _has_fn(mod, "decode") else "batch_decode"
+            logits, kv_cache, rnn_state = mod[_decode_fn](
                 tok_embed, mrope_deltas_d, kv_cache, rnn_state, params
             )
             kv_end(kv_cache)

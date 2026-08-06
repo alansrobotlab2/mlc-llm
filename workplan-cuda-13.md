@@ -6172,3 +6172,55 @@ reference slightly more tightly than the 0.8B does. Run the reference on GPU
 This does **not** close the end-to-end 35B gate — the backbone, mRoPE and the loader
 are still ungated on that model, and that still wants the fp8 reference leg of §6.1.
 It does mean the piece with no prior coverage at all now has some.
+
+### 24.8 The 35B VL runs end to end — and the free-running gate is the wrong instrument for it
+
+**The memory blocker cleared itself.** The ROS stack's 24.5 GB process exited, and the
+fp8 reference leg of §6.1 loaded at 42 GB peak. `reference_outputs_vl5_35b.pt` is built
+(5 prompts, `Qwen/Qwen3.6-35B-A3B-FP8`) and the reference is coherent — it identifies
+the cat correctly. So the "blocked" status was scheduling, exactly as §24.6 said.
+
+**`--greedy-parity-vl5` needed one fix to run at all.** It called `mod["prefill"]`;
+the MoE VL lib has no single-sequence prefill because the hybrid path is batch-only by
+construction and the engine always routes through `batch_prefill` for it
+([model.cc:350](cpp/serve/model.cc#L350)). The driver now falls back to
+`batch_prefill`/`batch_decode` when the dense entries are absent, rather than growing
+the spec for one harness.
+
+**Then it read 103/250 — and that number does not mean what it looks like.** The
+driver decodes **free-running**, so once MLC picks a different token it is conditioned
+on a different prefix and every later position is incomparable. The 35B's chat template
+opens a `<think>` block, so the outputs are long chains of reasoning where a single
+reroute changes everything downstream. First divergences were at steps 25, 10, 35, 2
+and 19 — a broken prefill would diverge at step 1 on all five.
+
+**Teacher-forced, the picture is different** —
+[scripts/vl_teacher_forced_gate.py](scripts/vl_teacher_forced_gate.py):
+
+| prompt | top-1 at prefill | ref rank of our token | logit corr | ref margin | teacher-forced 50 |
+|---|---|---:|---:|---:|---:|
+| 1 | ✅ | 0 | 0.942 | 5.250 | 47/50 |
+| 2 | ✅ | 0 | 0.953 | 6.750 | 49/50 |
+| 3 | ✅ | 0 | 0.938 | 7.125 | 47/50 |
+| 4 | ✅ | 0 | 0.955 | 11.000 | 46/50 |
+| 5 | ✅ | 0 | 0.887 | 5.500 | 48/50 |
+| | **5/5** | | | | **237/250 (94.8%)** |
+
+At the one position both sides are guaranteed to be conditioned identically, **our
+top-1 matches on all five**, and the reference's own margins there are 5.25–11.0 nats —
+not near-ties. Feeding the reference's token at every step, agreement is **94.8%**
+against 41.2% free-running.
+
+**What this does and does not establish.** `image_embed`, the mRoPE `position_ids`, the
+MoE backbone and the loader all produce the right next token on every prompt — the VL
+path is doing what it should. It is **not** a margin-scored pass: the vl5 cache stores
+HF's logits only at the last prompt position, so the 13 teacher-forced disagreements
+cannot be classified near-tie vs wide-margin. And the comparison is `q4f16_1` (4-bit)
+against a W8A16 fp8 oracle, the pairing §6.1 already warns produces near-tie flips —
+though note the *text* 35B scores 139/139 wide-margin on that same pairing (§16.1), so
+quantization alone is not an automatic excuse.
+
+**To turn this into a real gate:** store per-step reference logits in the vl5 cache and
+score the 13 disagreements by the reference's margin, exactly as the text gate does.
+That is a small change to `run_reference_vl5` and is the last thing standing between
+the 35B VL and a pass/fail bar.
