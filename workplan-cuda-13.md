@@ -6271,3 +6271,10 @@ runs either model.
 103/250 on a model whose implementation is exact, because the chat template opens a
 `<think>` block and one reroute invalidates every later position. It is the right
 instrument for the 0.8B (short answers, 184/184) and the wrong one here.
+
+---
+
+> **Vision work has its own handoff doc: [qwen35_vision.md](qwen35_vision.md).** §24–§24.9 above
+> are the measurements and the traps; that file is the status, the reproduce-it commands, the
+> ranked remaining work (B3 plumbing → B4 radix delta-keying → B5 chat template → the two serving
+> gates → video) and the file inventory. Start there for anything multimodal.

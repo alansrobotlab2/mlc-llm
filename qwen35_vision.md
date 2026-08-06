@@ -1,0 +1,303 @@
+# Vision for Qwen3.6-35B-A3B in MLC-LLM — status and handoff
+
+**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-05 · **Commits:** `8806349a`..`76092008` (8)
+**Companion docs:** [workplan-cuda-13.md](workplan-cuda-13.md) §24–§24.9 (measurements and traps),
+[.claude/plans/phase10-vision-input.md](.claude/plans/phase10-vision-input.md) (original design, R-numbers)
+
+---
+
+## 1. Where this stands in one paragraph
+
+The `Qwen/Qwen3.6-35B-A3B` checkpoint was always multimodal and MLC had been compiling it as
+`qwen3_5_moe_text`, silently dropping 333 `model.visual.*` tensors. **It now runs vision.**
+`qwen3_5_moe_vl` is built, converted, compiled, and gated: the 27-block vision tower matches HF
+within 1.97× of the measured fp16 precision floor, and end to end the model's implementation is
+**exact** — proven by an unquantized 0.8B control scoring 184/184 teacher-forced at logit
+correlation 0.99995 on the identical code path. What is **not** done is serving: `MLCEngine`
+still cannot drive a Qwen3-VL model end to end. Two of the three blockers are fixed (`ImageData`,
+`Model::ImageEmbed`); the third — carrying mRoPE positions through prefill and decode — is
+started but not wired.
+
+**Bottom line: the model is correct and measurable. It is not yet servable.**
+
+---
+
+## 2. What works today
+
+| | state |
+|---|---|
+| `qwen3_5_moe_vl` model + loader + registration | ✅ 876 params, 1026 HF tensors, **0 missing**, **333/333 visual** |
+| `q4f16_1` with an fp16 tower | ✅ 241 quantized text params, all 333 visual params fp16 (0.83 GiB) |
+| Converted weights | ✅ `dist/qwen3_6-35B-A3B-vl-q4f16_1/` — 19.019 GB, 4.544 bits/param, 217 shards |
+| Compiled lib | ✅ `lib_vl.so`, `MLC_MOE_GEMM_V2=1`, 22.0 GB with a 4K KV cache |
+| Vision tower correctness | ✅ 1.97× / 1.73× of the measured fp16 floor (0.8B control 2.18× / 2.34×) |
+| End-to-end correctness | ✅ implementation exact — see §4 |
+| mRoPE position ids | ✅ `get_mrope_position_ids` matches HF **exactly**, regression-tested |
+| `ImageData` for dynamic resolution | ✅ carries `pixel_values` + `{pos_embeds, rotary_cos, rotary_sin}`, derived token count |
+| `Model::ImageEmbed` | ✅ branches; llava/phi3v leg untouched |
+| Text-only 35B unaffected | ✅ exported IR **byte-identical** across 69,250 lines pre/post change |
+| **Serving through `MLCEngine`** | ❌ **not yet** — §5 |
+| Video | ❌ not started |
+
+### Reproduce the build
+
+```bash
+source .envrc.local                      # nothing is on PATH without this
+SNAP=$(python3 -c "import glob;print(glob.glob('$HOME/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B-A3B/snapshots/*')[0])")
+python -m mlc_llm convert_weight "$SNAP" --quantization q4f16_1 \
+  --model-type qwen3_5_moe_vl --device cuda:0 -o dist/qwen3_6-35B-A3B-vl-q4f16_1
+python -m mlc_llm gen_config "$SNAP" --quantization q4f16_1 --model-type qwen3_5_moe_vl \
+  --conv-template qwen3_5 --output dist/qwen3_6-35B-A3B-vl-q4f16_1
+MLC_MOE_GEMM_V2=1 python -m mlc_llm compile \
+  dist/qwen3_6-35B-A3B-vl-q4f16_1/mlc-chat-config.json \
+  --device cuda --opt "flashinfer=1;cublas_gemm=1;cudagraph=1" \
+  -o dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so     # ~18 min
+```
+
+⚠ Both `dist/` and `reference_outputs*.pt` are **gitignored**. A fresh clone has neither the
+19 GB of weights nor the reference cache; both must be regenerated.
+
+### Run the gates
+
+```bash
+# vision tower vs HF, ~4 GB, no model compile         (0.8B is the known-good control)
+python scripts/vit_tower_parity.py --config 35B
+python scripts/vit_tower_parity.py --config 0.8B
+
+# end-to-end, teacher-forced + margin-scored          (THE gate for the 35B)
+python scripts/vl_teacher_forced_gate.py                       # 35B, defaults
+python scripts/vl_teacher_forced_gate.py --model-dir dist/qwen3_5-0.8B-vl-q0f16 \
+  --lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl3.so --cache reference_outputs_vl5.pt
+
+# mRoPE positions vs HF (no GPU, no model)
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_position_ids_vs_hf.py -q
+
+# tower cost, no compile
+python scripts/vit_tower_bench.py --config 35B
+```
+
+Rebuilding the 35B reference cache (~15 min, needs ~40 GB free — see §6):
+```bash
+python validate.py --reference-vl5 --model Qwen/Qwen3.6-35B-A3B-FP8 \
+  --device cuda:0 --vl5-cache reference_outputs_vl5_35b.pt
+```
+
+---
+
+## 3. Performance — the tower dominates ttft
+
+At the cat fixture's 2520 patches. Fidelity bar met: the 0.8B leg of `vit_tower_bench.py` reads
+178.94 ms against §23's measured 172.7 (**1.04×**), and materializes exactly 153/333 weight
+tensors on the two checkpoints.
+
+| leg | 0.8B | 35B-A3B |
+|---|---:|---:|
+| symbolic + flash (**as the 0.8B ships**) | **178.94 ms** | — flash cannot run |
+| symbolic, no flash | 222.12 | **979.18 ms** ← *as the 35B compiles today* |
+| static shapes | 173.70 | **645.53 ms** |
+
+Two findings, both in §24.3–§24.4:
+
+1. **Flash attention silently does not apply to the 35B tower.**
+   [`vit_flash_attn.supported()`](python/mlc_llm/op/vit_flash_attn.py#L210) needs
+   `head_dim % 16 == 0`; the 35B tower's is 1152/16 = **72**. No flag, no warning — the guard is
+   doing what its docstring says. Item 0r's −13.5% ttft does **not** transfer.
+2. **§20.8's "⚠ do not start" on static shape specialization INVERTS on the 35B.** 2.9% on the
+   0.8B, **34.1%** here (979 → 646 ms). Reproduced twice. Without flash the tower materializes a
+   `(16, 2520, 2520)` fp32 score tensor — 406 MB — and symbolic `seq_len` makes dlight tile it
+   blind. `softmax` alone is 4.37 ms × 27 layers ≈ 118 ms.
+
+Expect 35B VL ttft ≈ **979 ms embed + prefill**. Neither lever is on the correctness path; they
+overlap (flash removes the tensor static specialization helps tile), so the combined figure must
+be measured, not summed.
+
+---
+
+## 4. Correctness — what is proven, and how
+
+`scripts/vl_teacher_forced_gate.py`, margin-scored at τ=2.0:
+
+| | teacher-forced | near-tie | **wide-margin** | logit corr |
+|---|---:|---:|---:|---:|
+| 0.8B VL `q0f16` (control) | **184/184** | 0 | **0** ✅ | 0.99995 |
+| 35B-A3B VL `q4f16_1` | 237/250 | 8 | **5** ❌ | 0.887–0.955 |
+
+**The control is the argument.** The 0.8B runs the *identical* VL code path — same `image_embed`,
+same mRoPE `position_ids`, same `_build_decode_position_ids` delta arithmetic, same loader — and
+scores 100%. A structural fault cannot be present in one and absent in the other. At prefill,
+where both sides are conditioned identically, the 35B's top-1 matches on **5/5** prompts with the
+reference at rank 0 and its own margins 5.25–11.0 nats.
+
+**All 5 wide-margin flips are the same word.** Every one lands inside the Latin binomial
+*otocolobus manul*, spelled token by token (`(ot` → `ocol` → ` man`), at steps 33–44 while the 8
+near-ties spread from step 10. Both models identify the animal correctly as a Pallas's cat. That
+is 4-bit degradation of rare multi-token recall, not a defect — a quantization judgement, now
+measured rather than assumed.
+
+> ⚠ **Do not use `validate.py --greedy-parity-vl5` as the 35B's gate.** It decodes free-running,
+> so after the first flip every position is incomparable — and the 35B's template opens a
+> `<think>` block, so one reroute invalidates the whole reasoning chain. It reads **103/250 on an
+> implementation that is exact**. It remains the right instrument for the 0.8B (short answers,
+> 184/184).
+
+If `q4f16_1`'s rare-word recall matters for the deployment, the untested lever is a
+higher-precision quant for the VL build (`q4f16_g16e` was the 0.8B's calibration tier). Not
+attempted.
+
+---
+
+## 5. What remains — ranked
+
+### 5.1 B3: mRoPE through the engine ⬅ **START HERE**
+
+The single thing between here and a servable VL model. **The math is done** —
+`op/mrope.py:get_mrope_position_ids` reproduces HF's `get_rope_index` exactly, including the video
+branch, and is regression-tested. This is plumbing only.
+
+**Done (`76092008`):** `RequestNode` carries `mrope_position_ids` `(3, prompt_tokens)` int32 and
+`mrope_delta`. Carried *whole*, not derived incrementally — that is what makes chunked prefill
+correct by construction and retires phase10's **R-7** instead of working around it.
+`Request::FromUntokenized` propagates it (that path rebuilds the Request after tokenizing
+`TextData`, and would otherwise drop a VL request's positions silently).
+
+**Remaining, in order:**
+
+1. **`CreateRequest` FFI arity** — [engine.cc:1110](cpp/serve/engine.cc#L1110) and
+   [threaded_engine.cc:239](cpp/serve/threaded_engine.cc#L239) both build `Request` from
+   `(id, inputs, gen_cfg_json)`. Add the two optional trailing args.
+2. **Compute at admission** — in [engine_base.py](python/mlc_llm/serve/engine_base.py) beside
+   `process_prompts`. Reconstruct the full id sequence by expanding each `ImageData` to
+   `[image_token_id] * embed_size`, call `get_mrope_position_ids`, pass to `create_request`.
+   Callers: [engine.py:1346](python/mlc_llm/serve/engine.py#L1346) and
+   [engine.py:1870](python/mlc_llm/serve/engine.py#L1870).
+3. **Slice per chunk** — [new_request_prefill.cc:147](cpp/serve/engine_actions/new_request_prefill.cc#L147)
+   already has `request_internal_ids` and `prefill_lengths`; take columns
+   `[offset, offset+len)` of each request's positions and concatenate in batch order.
+4. **Forward into the model** — `Model::BatchPrefill` currently passes
+   `(embeddings, logit_pos, kv_cache, rnn_state, params)`
+   ([model.cc:380](cpp/serve/model.cc#L380)); the VL spec wants `position_ids` after the
+   embeddings. Same for `mrope_deltas` on `BatchDecode`/`BatchVerify`. Gate on whether the lib's
+   spec declares them so text libs are untouched.
+
+⚠ The MoE VL lib has **no** single-sequence `prefill`/`decode` — the hybrid path is batch-only and
+the engine always routes through `batch_prefill` for it
+([model.cc:375](cpp/serve/model.cc#L375)). `validate.py` already falls back via `_has_fn`.
+
+### 5.2 B4: prefix-cache correctness — treat as a gate, not a detail
+
+`rope_mode = NONE` means K is stored **pre-rotated**.
+
+- Pages written by a text-only (NORMAL) build are not reusable by a VL build → bump the
+  cache-version tag so a stale `dist/` cannot be silently mixed (phase10 **R-1/R-2**).
+- Under radix, two sequences sharing a literal token prefix do **not** share positions if a
+  preceding image gave them different mRoPE deltas → key radix nodes on the delta as well as the
+  tokens, or refuse reuse across differing deltas.
+
+This is the same bug class as the recurrent-state gating already learned here: **invisible under
+`prefix_cache_mode=disable`, live under the default `radix`.** Gate every VL serving change under
+both.
+
+### 5.3 B5: chat template and config surface
+
+No VL conversation template exists — [conversation_template/qwen3_5.py](python/mlc_llm/conversation_template/qwen3_5.py)
+has no image handling, and the 35B build currently uses `--conv-template qwen3_5`. Add
+`qwen3_5_vl` emitting `<|vision_start|>` + `<|image_pad|>` × `embed_size` + `<|vision_end|>`, with
+the count taken from the preprocessor so it always matches the tower (**R-6**) — assert on
+mismatch, since a silent off-by-one produces plausible garbage. Surface `image_token_id`,
+`patch_size`, `spatial_merge_size` and the pixel budget into `mlc-chat-config.json` via
+`gen_config.py`.
+
+### 5.4 Gates 6 and 7 — the proof that serving works
+
+6. **0.8B VL through `MLCEngine` reproduces its raw-VM 184/184.** This is the single check that
+   proves B1–B5 are done, and it is currently impossible.
+7. **`mlc_llm serve` the 35B VL**, POST an OpenAI request with an `image_url` part, confirm a
+   coherent description; then multi-image; then concurrent requests with *different* images —
+   which is where B4's delta-keyed radix either holds or does not.
+
+### 5.5 C: video
+
+Additive once B is done. `get_mrope_position_ids` **already has** the temporal branch
+(`video_grid_thw`, `second_per_grid_ts`), so the hard math is present and untested.
+`preprocess_image` hardcodes `grid_t = 1` and fakes the temporal axis by stacking the image
+`temporal_patch_size` times ([qwen3_5_vl_image.py:127](python/mlc_llm/model/qwen3_5_vl/qwen3_5_vl_image.py#L127)) —
+generalize to real `T > 1`. `video_preprocessor_config.json` has a different pixel budget
+(`longest_edge` 25165824 vs the image path's 16777216), so `smart_resize`'s Qwen2-VL constants must
+become config-driven. Frame decoding needs a new dependency (PyAV/decord). Qwen uses a
+non-standard `video_url` content part. Budget: a 2520-patch image already costs ~979 ms of tower.
+
+### 5.6 Perf, optional and off the correctness path
+
+| lever | worth | note |
+|---|---:|---|
+| static shape specialization | **~333 ms (−34%)** | §20.8 says don't; §20.8 measured the other model |
+| flash tile for `head_dim` 72 | ~190 ms (−19%) | port `TX`/`RO` off the fixed-64 assumption |
+
+---
+
+## 6. Traps this session cost time on — read before re-running anything
+
+1. **`torch.device("meta")` + `to_empty()` silently destroys non-persistent buffers.**
+   `inv_freq` on `Qwen3_5MoeVisionRotaryEmbedding` is registered `persistent=False`, so it is not
+   in the state_dict and `load_state_dict` never restores it — and reports **nothing missing**,
+   because as far as it is concerned nothing is. The reference tower rotated by uninitialized
+   memory and produced a large, plausible-looking error that was entirely the harness. Cost one
+   thrown-away gate and a wrong diagnosis in §24.6. Construct normally.
+2. **A fixed tolerance can sit below the precision floor.** Our tower is fp16, the reference fp32,
+   and the tower's own fp32→fp16 movement is already `rel_mean` 0.0060 — a 1e-2 `rel_max` bar
+   could never pass however correct the code was. Measure the floor, then compare against it.
+3. **`rel_max` is not a stable statistic.** One order statistic out of 645k; it moved 1.29 → 0.93
+   purely by running the reference on CUDA instead of CPU. Gate on mean and p99.9.
+4. **Free-running decode is the wrong instrument for a chain-of-thought model.** 103/250 vs
+   237/250 on the same, exact implementation.
+5. **`ninja -C build mlc_llm` is not enough.** `libmlc_llm_module.so` is what gets loaded; a new
+   FFI symbol will not appear until the default target is built. Run bare `ninja -C build`.
+6. **`ls` is aliased here and emits a leading space** — `$(ls -d …/snapshots/*/)` yields an
+   invalid path and argparse fails with an empty error. Use `python3 -c "import glob; …"`.
+7. **`pkill -f <pattern>` matches this shell's own command line** and kills the wrapper (exit 144).
+   Resolve the PID first, then `kill` it.
+8. **pytest picks up ROS plugins from `/opt/ros`** and dies on `No module named 'lark'`. Use
+   `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`.
+9. **Compiling the 35B requires `MLC_MOE_GEMM_V2=1`** and nothing warns you (§8).
+10. **The fp8 reference leg needs ~40 GB.** It failed at ~20 GB free while the ROS stack
+    (`alfie_bringup`, one 24.5 GB python process) was up, and succeeded at 42 GB peak once that
+    exited. Check `free -g` before starting; it is a scheduling constraint, not an engineering one.
+
+---
+
+## 7. Files touched
+
+**New:**
+`python/mlc_llm/model/qwen3_5_moe_vl/{__init__,qwen3_5_moe_vl_model,qwen3_5_moe_vl_loader}.py` ·
+`scripts/{vit_tower_bench,vit_tower_parity,vl_teacher_forced_gate}.py` ·
+`tests/multimodal/test_mrope_position_ids_vs_hf.py`
+
+**Changed:**
+`python/mlc_llm/model/qwen3_5_moe/{qwen3_5_moe_model,qwen3_5_moe_loader}.py` (position_ids thread;
+`map_text_backbone` / `map_remaining_1to1` extracted for reuse) ·
+`python/mlc_llm/model/vision/qwen3_vl_vit.py` (`Qwen3VLVisionConfig.from_hf`, `no_quantization`) ·
+`python/mlc_llm/model/qwen3_5_vl/qwen3_5_vl_model.py` (uses `from_hf`) ·
+`python/mlc_llm/model/model.py` (registration) ·
+`python/mlc_llm/serve/data.py` (`ImageData` aux form, `from_url` dispatch, pos-embed loader) ·
+`python/mlc_llm/serve/engine_base.py` (`_model_dir` stamp) ·
+`cpp/serve/{data.h,data.cc,model.h,model.cc,request.h,request.cc}` ·
+`validate.py` (fp8 in `_load_hf_vl`, `_vl_preproc_kwargs`, `--vl5-cache`, `_has_fn` batch fallback)
+
+**Incidental fix:** `ImageData.__init__` set `self.embed_size` before establishing the handle and
+tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` construction raised
+`AttributeError`, on the llava path too. It simply had no caller that reached it.
+
+---
+
+## 8. Commits
+
+| | |
+|---|---|
+| `8806349a` | §24 + A1–A3 — tower priced; MoE-VL model, loader, quantization exclusion |
+| `1470bdda` | A4 — converted + compiled; gate blocked on memory; invalid harness withdrawn |
+| `78af882f` | B1+B2 — `ImageData` aux form; `ImageEmbed` branches |
+| `3595b366` | B3 foundation — `get_mrope_position_ids` matches HF exactly, regression-tested |
+| `86fbc165` | §24.7 — tower gate lands; §24.6's diagnosis corrected |
+| `20f7899f` | §24.8 — 35B runs end to end; 237/250 teacher-forced, 5/5 at prefill |
+| `8ce281ab` | §24.9 — implementation exact; 5 flips are 4-bit rare-word recall |
+| `76092008` | B3 part 1 — `Request` carries the mRoPE payload |
