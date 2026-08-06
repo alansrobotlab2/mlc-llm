@@ -104,6 +104,36 @@ RequestStateEntry PreemptLastRunningRequestStateEntry(
  * \param child_sample_indices The indices of the child requests to sample.
  * \return The processed logits and the sampled results.
  */
+/*!
+ * \brief Assemble mRoPE positions for a batch, `(3, sum(lengths))` int32 on the host.
+ *
+ * Returns std::nullopt unless `model` requires them, so the text path allocates nothing.
+ *
+ * Each request carries positions for its **whole** prompt, so a batch entry is the column
+ * slice `[offsets[i], offsets[i] + lengths[i])`. An image span split across two prefill
+ * chunks therefore needs no special case. Past the end of the prompt — a decode token, or a
+ * preempted request re-prefilling what it generated — the positions continue as
+ * `index + delta` on all three axes, which is the rule decode itself uses and which joins
+ * continuously to the prompt's last position.
+ *
+ * \param rsentries The batch, in the order the embeddings were concatenated.
+ * \param offsets Each entry's absolute start position within its own sequence.
+ * \param lengths Each entry's token count.
+ */
+Optional<Tensor> BuildMRoPEPositions(const std::vector<RequestStateEntry>& rsentries,
+                                     const std::vector<int64_t>& offsets,
+                                     const std::vector<int>& lengths, const Model& model);
+
+/*!
+ * \brief Assemble the per-sequence mRoPE deltas for a batch, `(batch, 1)` int32 on the host.
+ *
+ * Decode has one token at one position, so the three mRoPE axes collapse to
+ * `cache_position + delta` and the model rebuilds them itself from this.
+ * Returns std::nullopt unless `model` requires them.
+ */
+Optional<Tensor> BuildMRoPEDeltas(const std::vector<RequestStateEntry>& rsentries,
+                                  const Model& model);
+
 std::pair<Tensor, std::vector<SampleResult>> ApplyLogitProcessorAndSample(
     const LogitProcessor& logit_processor, const Sampler& sampler, const Tensor& logits,
     const Array<GenerationConfig>& generation_cfg, const Array<String>& request_ids,

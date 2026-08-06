@@ -158,12 +158,27 @@ class BatchDecodeActionObj : public EngineActionObj {
     RECORD_EVENT(trace_recorder_, request_ids, "start decode");
     Tensor logits;
     if (is_every_request_single_token) {
-      logits = models_[0]->BatchDecode(embeddings, request_internal_ids);
+      logits = models_[0]->BatchDecode(embeddings, request_internal_ids,
+                                       BuildMRoPEDeltas(running_rsentries, models_[0]));
       TVM_FFI_ICHECK_EQ(logits->ndim, 3);
       TVM_FFI_ICHECK_EQ(logits->shape[0], num_rsentries);
       TVM_FFI_ICHECK_EQ(logits->shape[1], 1);
     } else {
-      logits = models_[0]->BatchPrefill(embeddings, request_internal_ids, lengths);
+      // Multi-token decode (jump-forward, retokenization) goes through the prefill entry,
+      // which wants explicit positions rather than a delta. These tokens all sit past the
+      // prompt, so the offset is what the sequence already holds: the prompt plus every
+      // committed token except the ones being fed now.
+      std::vector<int64_t> offsets;
+      offsets.reserve(num_rsentries);
+      for (int i = 0; i < num_rsentries; ++i) {
+        const RequestStateEntry& rsentry = running_rsentries[i];
+        offsets.push_back(rsentry->request->prompt_tokens +
+                          static_cast<int64_t>(rsentry->mstates[0]->committed_tokens.size()) -
+                          lengths[i]);
+      }
+      logits = models_[0]->BatchPrefill(
+          embeddings, request_internal_ids, lengths, /*cache_prefill=*/false,
+          BuildMRoPEPositions(running_rsentries, offsets, lengths, models_[0]));
       TVM_FFI_ICHECK_EQ(logits->ndim, 3);
       TVM_FFI_ICHECK_EQ(logits->shape[0], 1);
       TVM_FFI_ICHECK_EQ(logits->shape[1], num_rsentries);

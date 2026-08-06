@@ -1,6 +1,6 @@
 # Vision for Qwen3.6-35B-A3B in MLC-LLM — status and handoff
 
-**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-05 · **Commits:** `8806349a`..`76092008` (8)
+**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-05 · **Commits:** `8806349a`..`HEAD` (10)
 **Companion docs:** [workplan-cuda-13.md](workplan-cuda-13.md) §24–§24.9 (measurements and traps),
 [.claude/plans/phase10-vision-input.md](.claude/plans/phase10-vision-input.md) (original design, R-numbers)
 
@@ -13,12 +13,13 @@ The `Qwen/Qwen3.6-35B-A3B` checkpoint was always multimodal and MLC had been com
 `qwen3_5_moe_vl` is built, converted, compiled, and gated: the 27-block vision tower matches HF
 within 1.97× of the measured fp16 precision floor, and end to end the model's implementation is
 **exact** — proven by an unquantized 0.8B control scoring 184/184 teacher-forced at logit
-correlation 0.99995 on the identical code path. What is **not** done is serving: `MLCEngine`
-still cannot drive a Qwen3-VL model end to end. Two of the three blockers are fixed (`ImageData`,
-`Model::ImageEmbed`); the third — carrying mRoPE positions through prefill and decode — is
-started but not wired.
+correlation 0.99995 on the identical code path. All three serving blockers are now fixed
+(`ImageData`, `Model::ImageEmbed`, and mRoPE through prefill and decode): the 0.8B VL answers a
+real image through the engine. What remains before an ordinary client can send that request is
+the VL chat template (**B5**) and prefix-cache safety across differing mRoPE deltas (**B4**).
 
-**Bottom line: the model is correct and measurable. It is not yet servable.**
+**Bottom line: the model is correct, measurable, and servable — but only to a caller that
+assembles the prompt itself.**
 
 ---
 
@@ -36,7 +37,9 @@ started but not wired.
 | `ImageData` for dynamic resolution | ✅ carries `pixel_values` + `{pos_embeds, rotary_cos, rotary_sin}`, derived token count |
 | `Model::ImageEmbed` | ✅ branches; llava/phi3v leg untouched |
 | Text-only 35B unaffected | ✅ exported IR **byte-identical** across 69,250 lines pre/post change |
-| **Serving through `MLCEngine`** | ❌ **not yet** — §5 |
+| **Serving through the engine** | ✅ **the 0.8B VL answers an image end to end** — §5.1 |
+| VL chat template (`<\|vision_start\|>` emission) | ❌ **B5** — prompts must still be assembled by hand |
+| Prefix-cache safety across differing mRoPE deltas | ❌ **B4** |
 | Video | ❌ not started |
 
 ### Reproduce the build
@@ -148,36 +151,35 @@ attempted.
 
 ## 5. What remains — ranked
 
-### 5.1 B3: mRoPE through the engine ⬅ **START HERE**
+### 5.1 B3: mRoPE through the engine — ✅ **DONE**
 
-The single thing between here and a servable VL model. **The math is done** —
-`op/mrope.py:get_mrope_position_ids` reproduces HF's `get_rope_index` exactly, including the video
-branch, and is regression-tested. This is plumbing only.
+All four steps landed. The 0.8B VL now answers a real image through `SyncMLCEngine`
+("A cat is in this picture."), and the same lib serves a text-only prompt unchanged.
 
-**Done (`76092008`):** `RequestNode` carries `mrope_position_ids` `(3, prompt_tokens)` int32 and
-`mrope_delta`. Carried *whole*, not derived incrementally — that is what makes chunked prefill
-correct by construction and retires phase10's **R-7** instead of working around it.
-`Request::FromUntokenized` propagates it (that path rebuilds the Request after tokenizing
-`TextData`, and would otherwise drop a VL request's positions silently).
+| step | where |
+|---|---|
+| 1. `create_request` FFI arity | `RequestFromPackedArgs` in [request.cc](cpp/serve/request.cc); both engines take the two trailing args packed, because tvm-ffi's typed unpacking is strict on arity and `SyncMLCEngine.create_request` is a public API that must keep working with three |
+| 2. Compute at admission | `compute_mrope_payload` in [engine_base.py](python/mlc_llm/serve/engine_base.py), called from both `engine.py` sites and `sync_engine.py` |
+| 3. Slice per chunk | `BuildMRoPEPositions` / `BuildMRoPEDeltas` in [action_commons.cc](cpp/serve/engine_actions/action_commons.cc) |
+| 4. Forward into the model | `Model::BatchPrefill(..., position_ids)` and `BatchDecode(..., mrope_deltas)`, gated on `RequiresMRoPEPositions()` |
 
-**Remaining, in order:**
+Two things the plan did not anticipate:
 
-1. **`CreateRequest` FFI arity** — [engine.cc:1110](cpp/serve/engine.cc#L1110) and
-   [threaded_engine.cc:239](cpp/serve/threaded_engine.cc#L239) both build `Request` from
-   `(id, inputs, gen_cfg_json)`. Add the two optional trailing args.
-2. **Compute at admission** — in [engine_base.py](python/mlc_llm/serve/engine_base.py) beside
-   `process_prompts`. Reconstruct the full id sequence by expanding each `ImageData` to
-   `[image_token_id] * embed_size`, call `get_mrope_position_ids`, pass to `create_request`.
-   Callers: [engine.py:1346](python/mlc_llm/serve/engine.py#L1346) and
-   [engine.py:1870](python/mlc_llm/serve/engine.py#L1870).
-3. **Slice per chunk** — [new_request_prefill.cc:147](cpp/serve/engine_actions/new_request_prefill.cc#L147)
-   already has `request_internal_ids` and `prefill_lengths`; take columns
-   `[offset, offset+len)` of each request's positions and concatenate in batch order.
-4. **Forward into the model** — `Model::BatchPrefill` currently passes
-   `(embeddings, logit_pos, kv_cache, rnn_state, params)`
-   ([model.cc:380](cpp/serve/model.cc#L380)); the VL spec wants `position_ids` after the
-   embeddings. Same for `mrope_deltas` on `BatchDecode`/`BatchVerify`. Gate on whether the lib's
-   spec declares them so text libs are untouched.
+- **`ImageData` had to gain `grid_thw`.** `embed_size` does not determine the mRoPE layout —
+  an image occupies an `h/merge × w/merge` block whose height and width advance the H and W
+  axes independently, so `h·w = num_patches` is not enough. After preprocessing this is the
+  only place the grid survives, and a tvm-ffi `Object` cannot hold a Python attribute
+  (`__slots__`, §7).
+- **`num_prefilled_tokens` is not a chunk's offset into the prompt.** A prefix-cache hit pops
+  the matched prefix without it ever passing through that counter, so
+  `RequestModelState` gained `num_prefix_cached_tokens` and the offset is the sum. Nothing
+  else in the engine needed absolute prompt positions, which is why the gap had gone
+  unnoticed.
+
+⚠ Only the hybrid `batch_prefill` / `batch_decode` paths carry the positions. Speculative
+decoding, disaggregation and the single-sequence entries `TVM_FFI_ICHECK`-fail on a model
+that requires them rather than silently calling with the wrong arity — none of those paths
+has a VL lib to drive.
 
 ⚠ The MoE VL lib has **no** single-sequence `prefill`/`decode` — the hybrid path is batch-only and
 the engine always routes through `batch_prefill` for it
@@ -197,20 +199,34 @@ This is the same bug class as the recurrent-state gating already learned here: *
 `prefix_cache_mode=disable`, live under the default `radix`.** Gate every VL serving change under
 both.
 
-### 5.3 B5: chat template and config surface
+### 5.3 B5: chat template and config surface ⬅ **START HERE**
 
-No VL conversation template exists — [conversation_template/qwen3_5.py](python/mlc_llm/conversation_template/qwen3_5.py)
+Now the only thing between here and a request an ordinary client can send. No VL conversation
+template exists — [conversation_template/qwen3_5.py](python/mlc_llm/conversation_template/qwen3_5.py)
 has no image handling, and the 35B build currently uses `--conv-template qwen3_5`. Add
 `qwen3_5_vl` emitting `<|vision_start|>` + `<|image_pad|>` × `embed_size` + `<|vision_end|>`, with
-the count taken from the preprocessor so it always matches the tower (**R-6**) — assert on
-mismatch, since a silent off-by-one produces plausible garbage. Surface `image_token_id`,
-`patch_size`, `spatial_merge_size` and the pixel budget into `mlc-chat-config.json` via
-`gen_config.py`.
+the count taken from the preprocessor so it always matches the tower (**R-6**). Surface
+`image_token_id`, `patch_size`, `spatial_merge_size` and the pixel budget into
+`mlc-chat-config.json` via `gen_config.py`.
+
+The off-by-one hazard is now partly caught rather than silent: `compute_mrope_payload` raises
+when the number of `<|vision_start|>`-marked images in the prompt does not equal the number the
+request carries. mRoPE locates images by that marker (HF's rule) and a template that omits it
+does not error — it lays the image out as plain text and decodes into something plausible.
+The count of pad tokens itself is still unchecked; assert it in the template.
+
+Until B5 lands, a VL prompt must be assembled by hand as
+`[TokenData(prefix ending in <|vision_start|>), ImageData, TokenData(suffix)]` — the engine
+expands the `ImageData` to `embed_size` slots on both the embedding and the mRoPE side, so no
+literal `<|image_pad|>` tokens are needed. See the working example in §5.4.
 
 ### 5.4 Gates 6 and 7 — the proof that serving works
 
-6. **0.8B VL through `MLCEngine` reproduces its raw-VM 184/184.** This is the single check that
-   proves B1–B5 are done, and it is currently impossible.
+6. **0.8B VL through the engine.** ✅ *Serving works.* With the hand-assembled prompt above the
+   0.8B VL answers `tests/multimodal/cat.jpeg` correctly ("A cat is in this picture."), and the
+   same lib serves a text-only prompt unchanged. Still to do: re-run the **184/184
+   teacher-forced** comparison through the engine rather than the raw VM, which is what proves
+   the engine path is numerically identical and not merely coherent.
 7. **`mlc_llm serve` the 35B VL**, POST an OpenAI request with an `image_url` part, confirm a
    coherent description; then multi-image; then concurrent requests with *different* images —
    which is where B4's delta-keyed radix either holds or does not.
@@ -278,9 +294,14 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
 `python/mlc_llm/model/vision/qwen3_vl_vit.py` (`Qwen3VLVisionConfig.from_hf`, `no_quantization`) ·
 `python/mlc_llm/model/qwen3_5_vl/qwen3_5_vl_model.py` (uses `from_hf`) ·
 `python/mlc_llm/model/model.py` (registration) ·
-`python/mlc_llm/serve/data.py` (`ImageData` aux form, `from_url` dispatch, pos-embed loader) ·
-`python/mlc_llm/serve/engine_base.py` (`_model_dir` stamp) ·
-`cpp/serve/{data.h,data.cc,model.h,model.cc,request.h,request.cc}` ·
+`python/mlc_llm/serve/data.py` (`ImageData` aux form + `grid_thw`, `from_url` dispatch, pos-embed
+loader) ·
+`python/mlc_llm/serve/engine_base.py` (`_model_dir` stamp; `compute_mrope_payload`) ·
+`python/mlc_llm/serve/{engine.py,sync_engine.py}` (mRoPE payload at `create_request`) ·
+`cpp/serve/{data.h,data.cc,model.h,model.cc,request.h,request.cc,request_state.h}` ·
+`cpp/serve/{engine.cc,threaded_engine.cc}` (packed `create_request`) ·
+`cpp/serve/engine_actions/{action_commons.h,action_commons.cc,batch_prefill_base.h,
+batch_prefill_base.cc,new_request_prefill.cc,batch_decode.cc}` ·
 `validate.py` (fp8 in `_load_hf_vl`, `_vl_preproc_kwargs`, `--vl5-cache`, `_has_fn` batch fallback)
 
 **Incidental fix:** `ImageData.__init__` set `self.embed_size` before establishing the handle and
@@ -301,3 +322,5 @@ tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` const
 | `20f7899f` | §24.8 — 35B runs end to end; 237/250 teacher-forced, 5/5 at prefill |
 | `8ce281ab` | §24.9 — implementation exact; 5 flips are 4-bit rare-word recall |
 | `76092008` | B3 part 1 — `Request` carries the mRoPE payload |
+| `4271cf28` | B3 part 2 — payload computed at admission, crosses the `create_request` FFI |
+| *(this)* | B3 parts 3+4 — sliced per chunk, forwarded into the model; **the 0.8B VL serves an image** |

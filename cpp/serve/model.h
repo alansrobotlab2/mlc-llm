@@ -162,10 +162,14 @@ class ModelObj : public Object {
    *   `..._with_history` variant; falls back to the standard prefill (with a
    *   warning) if not. No-op for non-hybrid models. The flag must be matched
    *   by `IsCachePrefillSupported()` to avoid silent fallback in production.
+   * \param position_ids mRoPE positions for this batch, shape `(3, total_length)` int32
+   *   on the host, laid out in `seq_ids` order. Required exactly when
+   *   `RequiresMRoPEPositions()` is true; ignored otherwise.
    * \return The logits for the next token.
    */
   virtual Tensor BatchPrefill(const ObjectRef& embeddings, const std::vector<int64_t>& seq_ids,
-                              const std::vector<int>& lengths, bool cache_prefill = false) = 0;
+                              const std::vector<int>& lengths, bool cache_prefill = false,
+                              const Optional<Tensor>& position_ids = std::nullopt) = 0;
 
   /*!
    * \brief Batch prefill function. Input hidden_states are computed from
@@ -192,14 +196,31 @@ class ModelObj : public Object {
   virtual bool IsCachePrefillSupported() const = 0;
 
   /*!
+   * \brief Whether this model's compiled entry points take mRoPE positions explicitly.
+   *
+   * True for a dynamic-resolution vision model (Qwen3-VL), which compiles with
+   * `rope_mode = NONE`: the KV cache does not rotate K, so positions cannot be inferred
+   * from sequence length and must be handed in. Gated on the same predicate the Python
+   * admission path uses (`vision_config` and `mrope_section` both present in the model
+   * config), which is what made the exporter put `position_ids` in the spec — so the two
+   * sides cannot disagree about which libs need it.
+   */
+  virtual bool RequiresMRoPEPositions() const = 0;
+
+  /*!
    * \brief Batch decode function. Embedding in, logits out.
    * The embedding order of sequences in `embeddings` follows
    * the order of `seq_ids`.
    * \param embeddings The embedding of last generated token in the entire batch.
    * \param seq_id The id of the sequence in the KV cache.
+   * \param mrope_deltas Per-sequence mRoPE deltas, shape `(batch, 1)` int32 on the host,
+   *   in `seq_ids` order. Decode has one token at one position, so the three mRoPE axes
+   *   collapse to `cache_position + delta` and the model rebuilds them itself. Required
+   *   exactly when `RequiresMRoPEPositions()` is true; ignored otherwise.
    * \return The logits for the next token for each sequence in the batch.
    */
-  virtual Tensor BatchDecode(const ObjectRef& embeddings, const std::vector<int64_t>& seq_ids) = 0;
+  virtual Tensor BatchDecode(const ObjectRef& embeddings, const std::vector<int64_t>& seq_ids,
+                             const Optional<Tensor>& mrope_deltas = std::nullopt) = 0;
 
   virtual Tensor BatchTreeDecode(const ObjectRef& embeddings, const std::vector<int64_t>& seq_ids,
                                  const std::vector<int>& lengths,

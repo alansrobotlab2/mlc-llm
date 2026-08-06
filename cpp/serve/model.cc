@@ -268,7 +268,8 @@ class ModelImpl : public ModelObj {
   }
 
   Tensor BatchPrefill(const ObjectRef& embeddings, const std::vector<int64_t>& seq_ids,
-                      const std::vector<int>& lengths, bool cache_prefill = false) final {
+                      const std::vector<int>& lengths, bool cache_prefill = false,
+                      const Optional<Tensor>& position_ids = std::nullopt) final {
     TVM_FFI_ICHECK(!seq_ids.empty());
     TVM_FFI_ICHECK_EQ(seq_ids.size(), lengths.size());
     int num_sequences = seq_ids.size();
@@ -347,6 +348,11 @@ class ModelImpl : public ModelObj {
     ObjectRef logit_pos_dref_or_nd =
         ft_.CopyToWorker0(logit_pos_nd, "logit_pos", {max_num_sequence_});
 
+    ObjectRef position_ids_dref_or_nd{nullptr};
+    if (require_mrope_positions_) {
+      position_ids_dref_or_nd = PreparePrefillPositionIds(position_ids, total_length);
+    }
+
     Function single_batch_prefill_func = ft_.single_batch_prefill_func_;
     Function prefill_func = ft_.prefill_func_;
     if (ft_.single_batch_extend_func_.defined()) {
@@ -369,19 +375,29 @@ class ModelImpl : public ModelObj {
       }
     }
 
-    // args: embeddings, logit_pos, kv_cache, [rnn_state,] params
+    // args: embeddings, [position_ids,] logit_pos, kv_cache, [rnn_state,] params
     ObjectRef ret;
     if (kind == KVStateKind::kHybrid) {
       // Hybrid always uses batch_prefill (single_batch prefill has tensor-based GDN args).
       // Route through the with-history variant when prefix-caching is requested.
       Function chosen_prefill =
           use_with_history ? ft_.prefill_with_history_func_ : prefill_func;
-      ret =
-          chosen_prefill(embeddings_dref_or_nd, logit_pos_dref_or_nd, kv_cache_, rnn_state_, params_)
-              .cast<ObjectRef>();
+      ret = require_mrope_positions_
+                ? chosen_prefill(embeddings_dref_or_nd, position_ids_dref_or_nd,
+                                 logit_pos_dref_or_nd, kv_cache_, rnn_state_, params_)
+                      .cast<ObjectRef>()
+                : chosen_prefill(embeddings_dref_or_nd, logit_pos_dref_or_nd, kv_cache_, rnn_state_,
+                                 params_)
+                      .cast<ObjectRef>();
     } else if (seq_ids.size() == 1 && !padded) {
+      TVM_FFI_ICHECK(!require_mrope_positions_)
+          << "The single-sequence prefill path does not carry mRoPE positions. Every VL model "
+             "in tree is hybrid and routes through batch_prefill; a pure-attention VL model "
+             "would need this branch threaded too.";
       ret = single_batch_prefill_func(embeddings_dref_or_nd, kv_cache_, params_).cast<ObjectRef>();
     } else {
+      TVM_FFI_ICHECK(!require_mrope_positions_)
+          << "The non-hybrid batch prefill path does not carry mRoPE positions. See above.";
       ret = prefill_func(embeddings_dref_or_nd, logit_pos_dref_or_nd, kv_cache_, params_)
                 .cast<ObjectRef>();
     }
@@ -529,7 +545,8 @@ class ModelImpl : public ModelObj {
     }
   }
 
-  Tensor BatchDecode(const ObjectRef& embeddings, const std::vector<int64_t>& seq_ids) final {
+  Tensor BatchDecode(const ObjectRef& embeddings, const std::vector<int64_t>& seq_ids,
+                     const Optional<Tensor>& mrope_deltas = std::nullopt) final {
     NVTXScopedRange nvtx_scope("BatchDecode num_seqs=" + std::to_string(seq_ids.size()));
     int num_sequence = seq_ids.size();
 
@@ -566,16 +583,25 @@ class ModelImpl : public ModelObj {
       embeddings_dref_or_nd = ft_.nd_view_func_(embeddings, embedding_shape).cast<ObjectRef>();
     }
 
-    // args: embeddings, kv_cache, [rnn_state,] params
+    // args: embeddings, [mrope_deltas,] kv_cache, [rnn_state,] params
     ObjectRef ret;
     if (kind == KVStateKind::kHybrid) {
       // Hybrid always uses batch_decode (single_batch decode has tensor-based GDN args).
-      ret =
-          ft_.decode_func_(embeddings_dref_or_nd, kv_cache_, rnn_state_, params_).cast<ObjectRef>();
+      ret = require_mrope_positions_
+                ? ft_.decode_func_(embeddings_dref_or_nd,
+                                   PrepareMRoPEDeltas(mrope_deltas, num_sequence), kv_cache_,
+                                   rnn_state_, params_)
+                      .cast<ObjectRef>()
+                : ft_.decode_func_(embeddings_dref_or_nd, kv_cache_, rnn_state_, params_)
+                      .cast<ObjectRef>();
     } else if (seq_ids.size() == 1) {
+      TVM_FFI_ICHECK(!require_mrope_positions_)
+          << "The single-sequence decode path does not carry mRoPE deltas.";
       ret = ft_.single_batch_decode_func_(embeddings_dref_or_nd, kv_cache_, params_)
                 .cast<ObjectRef>();
     } else {
+      TVM_FFI_ICHECK(!require_mrope_positions_)
+          << "The non-hybrid batch decode path does not carry mRoPE deltas.";
       ret = ft_.decode_func_(embeddings_dref_or_nd, kv_cache_, params_).cast<ObjectRef>();
     }
     Tensor logits;
@@ -1087,6 +1113,60 @@ class ModelImpl : public ModelObj {
            ft_.rnn_state_set_use_history_mode_func_.defined();
   }
 
+  bool RequiresMRoPEPositions() const final { return require_mrope_positions_; }
+
+  /*!
+   * \brief Stage the batch's mRoPE positions for the compiled `position_ids` argument.
+   *
+   * The spec takes `(3, 1, seq_len)`, and `seq_len` here is the *padded* total length —
+   * `seqlen_padding_factor_` can round it up past the real tokens. The padded tail is
+   * discarded compute (begin_forward was told the real lengths, so nothing is appended
+   * for it), so its positions are left at zero.
+   */
+  ObjectRef PreparePrefillPositionIds(const Optional<Tensor>& position_ids, int total_length) {
+    TVM_FFI_ICHECK(position_ids.has_value())
+        << "This model compiles with rope_mode = NONE and takes mRoPE positions explicitly, "
+           "but the prefill was driven without them. The engine action must slice them out "
+           "of the request.";
+    Tensor host = position_ids.value();
+    TVM_FFI_ICHECK_EQ(host->ndim, 2) << "mRoPE position_ids must be (3, batch_seq_len).";
+    TVM_FFI_ICHECK_EQ(host->shape[0], 3);
+    TVM_FFI_ICHECK_LE(host->shape[1], total_length)
+        << "Got " << host->shape[1] << " mRoPE positions for a batch of " << total_length
+        << " (padded) tokens.";
+    TVM_FFI_ICHECK(host->dtype == DataType::Int(32)) << "mRoPE position_ids must be int32.";
+
+    if (!position_ids_arr_.defined() || position_ids_arr_->shape[2] < total_length) {
+      position_ids_arr_ = Tensor::Empty({3, 1, total_length}, DataType::Int(32), Device{kDLCPU, 0});
+    }
+    int32_t* dst = static_cast<int32_t*>(position_ids_arr_->data);
+    const int32_t* src = static_cast<const int32_t*>(host->data);
+    int64_t stride = position_ids_arr_->shape[2];
+    int64_t num_real = host->shape[1];
+    for (int axis = 0; axis < 3; ++axis) {
+      std::memcpy(dst + axis * stride, src + axis * num_real, num_real * sizeof(int32_t));
+      std::memset(dst + axis * stride + num_real, 0, (total_length - num_real) * sizeof(int32_t));
+    }
+    Tensor view = position_ids_arr_.CreateView({3, 1, total_length}, DataType::Int(32));
+    // The batch is capped at prefill_chunk_size_ real tokens, but `total_length` above it
+    // is the padded count, so the reservation has to leave room for one padding round.
+    return ft_.CopyToWorker0(view, "mrope_position_ids",
+                             {3, 1, prefill_chunk_size_ + seqlen_padding_factor_});
+  }
+
+  /*! \brief Stage the batch's per-sequence mRoPE deltas for the compiled `mrope_deltas` arg. */
+  ObjectRef PrepareMRoPEDeltas(const Optional<Tensor>& mrope_deltas, int num_sequence) {
+    TVM_FFI_ICHECK(mrope_deltas.has_value())
+        << "This model compiles with rope_mode = NONE and rebuilds decode positions from "
+           "`cache_position + delta`, but the decode was driven without the deltas.";
+    Tensor host = mrope_deltas.value();
+    TVM_FFI_ICHECK_EQ(host->ndim, 2);
+    TVM_FFI_ICHECK_EQ(host->shape[0], num_sequence);
+    TVM_FFI_ICHECK_EQ(host->shape[1], 1);
+    TVM_FFI_ICHECK(host->dtype == DataType::Int(32)) << "mRoPE deltas must be int32.";
+    return ft_.CopyToWorker0(host, "mrope_deltas", {max_num_sequence_, 1});
+  }
+
   void EnableSlidingWindowForSeq(int64_t seq_id) final {
     if (this->kind == KVStateKind::kNone) {
       return;
@@ -1349,6 +1429,21 @@ class ModelImpl : public ModelObj {
     this->attention_sink_size_ = std::max(this->attention_sink_size_, 0);
     this->vocab_size_ = json::Lookup<int64_t>(config, "vocab_size");
     this->model_type_ = json::Lookup<std::string>(config, "model_type");
+    // Same predicate as `compute_mrope_payload` in engine_base.py, and the same one the
+    // exporter used to decide whether `position_ids` belongs in the spec. A model with
+    // both is dynamic-resolution vision: rope_mode = NONE, positions handed in.
+    // Note `config` here is the whole mlc-chat-config — the model's own fields are nested
+    // under "model_config", which is where these two live.
+    this->require_mrope_positions_ = false;
+    if (config.count("model_config")) {
+      if (auto model_config = config.at("model_config").as<tvm::ffi::json::Object>()) {
+        auto is_set = [&](const char* key) {
+          auto it = model_config.value().find(key);
+          return it != model_config.value().end() && (*it).second != nullptr;
+        };
+        this->require_mrope_positions_ = is_set("vision_config") && is_set("mrope_section");
+      }
+    }
   }
 
   //----------------------------
@@ -1367,6 +1462,8 @@ class ModelImpl : public ModelObj {
   int image_embed_size_ = -1;
   int seqlen_padding_factor_ = 1;
   std::string model_type_;
+  // Whether the compiled entry points take mRoPE positions/deltas explicitly.
+  bool require_mrope_positions_ = false;
   //----------------------------
   // TVM related states
   //----------------------------
@@ -1390,6 +1487,9 @@ class ModelImpl : public ModelObj {
   // Shared Tensor
   memory::Storage token_ids_storage_{nullptr};
   Tensor logit_pos_arr_{nullptr};
+  // Host staging buffer for mRoPE positions, grown on demand. Only ever allocated on a
+  // model that requires them.
+  Tensor position_ids_arr_{nullptr};
   ObjectRef disco_logits_arr_{nullptr};
   // A boolean indicating if tracing is enabled.
   bool trace_enabled_;

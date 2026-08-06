@@ -380,6 +380,9 @@ RequestStateEntry PreemptLastRunningRequestStateEntry(
       committed_token_ids.push_back(committed_token.GetTokenId());
     }
     mstate->num_prefilled_tokens = 0;
+    // Preemption re-prefills the sequence from the start, so any prefix the cache had
+    // supplied is no longer ahead of us.
+    mstate->num_prefix_cached_tokens = 0;
 
     Array<Data> inputs;
     if (rsentry->parent_idx == -1) {
@@ -422,6 +425,66 @@ RequestStateEntry PreemptLastRunningRequestStateEntry(
   }
   estate->running_rsentries_changed = true;
   return rsentry;
+}
+
+Optional<Tensor> BuildMRoPEPositions(const std::vector<RequestStateEntry>& rsentries,
+                                     const std::vector<int64_t>& offsets,
+                                     const std::vector<int>& lengths, const Model& model) {
+  if (!model->RequiresMRoPEPositions()) {
+    return std::nullopt;
+  }
+  TVM_FFI_ICHECK_EQ(rsentries.size(), offsets.size());
+  TVM_FFI_ICHECK_EQ(rsentries.size(), lengths.size());
+
+  int total_length = 0;
+  for (int length : lengths) {
+    total_length += length;
+  }
+  Tensor positions = Tensor::Empty({3, total_length}, DataType::Int(32), Device{kDLCPU, 0});
+  int32_t* dst = static_cast<int32_t*>(positions->data);
+
+  int64_t cursor = 0;
+  for (size_t i = 0; i < rsentries.size(); ++i) {
+    const Request& request = rsentries[i]->request;
+    TVM_FFI_ICHECK(request->mrope_position_ids.has_value())
+        << "Request " << request->id
+        << " reached a model that takes mRoPE positions, but carries none. They are computed "
+           "at admission by `compute_mrope_payload`; a request built outside that path cannot "
+           "be served by this model.";
+    Tensor prompt_positions = request->mrope_position_ids.value();
+    TVM_FFI_ICHECK_EQ(prompt_positions->ndim, 2);
+    TVM_FFI_ICHECK_EQ(prompt_positions->shape[0], 3);
+    TVM_FFI_ICHECK(prompt_positions->dtype == DataType::Int(32));
+    const int32_t* src = static_cast<const int32_t*>(prompt_positions->data);
+    int64_t prompt_len = prompt_positions->shape[1];
+    TVM_FFI_ICHECK_GE(offsets[i], 0);
+
+    for (int axis = 0; axis < 3; ++axis) {
+      for (int j = 0; j < lengths[i]; ++j) {
+        int64_t index = offsets[i] + j;
+        dst[axis * total_length + cursor + j] =
+            index < prompt_len ? src[axis * prompt_len + index]
+                               : static_cast<int32_t>(index + request->mrope_delta);
+      }
+    }
+    cursor += lengths[i];
+  }
+  TVM_FFI_ICHECK_EQ(cursor, total_length);
+  return positions;
+}
+
+Optional<Tensor> BuildMRoPEDeltas(const std::vector<RequestStateEntry>& rsentries,
+                                  const Model& model) {
+  if (!model->RequiresMRoPEPositions()) {
+    return std::nullopt;
+  }
+  int num_sequences = rsentries.size();
+  Tensor deltas = Tensor::Empty({num_sequences, 1}, DataType::Int(32), Device{kDLCPU, 0});
+  int32_t* dst = static_cast<int32_t*>(deltas->data);
+  for (int i = 0; i < num_sequences; ++i) {
+    dst[i] = static_cast<int32_t>(rsentries[i]->request->mrope_delta);
+  }
+  return deltas;
 }
 
 std::pair<Tensor, std::vector<SampleResult>> ApplyLogitProcessorAndSample(

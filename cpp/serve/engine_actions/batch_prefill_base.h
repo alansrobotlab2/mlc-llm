@@ -97,6 +97,22 @@ class BatchPrefillBaseActionObj : public EngineActionObj {
       const std::vector<bool>& rsentry_activated, const std::vector<SampleResult>& sample_results);
 
   /*!
+   * \brief Assemble the mRoPE positions for one prefill batch, in `prefill_lengths` order.
+   *
+   * Derives each chunk's absolute offset within its prompt — the chunks already prefilled
+   * plus any prefix the cache supplied — and defers to `serve::BuildMRoPEPositions`.
+   *
+   * \param prefill_inputs The batch, in the order the embeddings were concatenated.
+   * \param prefill_lengths The per-request chunk length, same order.
+   * \param model The model whose entry points will be driven.
+   * \param model_id Its index into each request's per-model states.
+   * \return A host `(3, total_length)` int32 tensor, or std::nullopt.
+   */
+  Optional<Tensor> BuildMRoPEPositions(const std::vector<PrefillInput>& prefill_inputs,
+                                       const std::vector<int>& prefill_lengths, const Model& model,
+                                       int model_id);
+
+  /*!
    * \brief Get the concatenated IntTuple of RequestModelState input data, return empty IntTuple if
    * there is untokenized data.
    * \param mstate The RequestModelState whose input data is to be concatenated.

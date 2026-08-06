@@ -59,6 +59,16 @@ class RequestModelStateNode : public Object {
   int64_t cached_committed_tokens = 0;
   /*! \brief The number of tokens that is already prefilled from the inputs. */
   int64_t num_prefilled_tokens = 0;
+  /*!
+   * \brief The number of leading prompt tokens the prefix cache supplied, so that they were
+   * never prefilled.
+   *
+   * `num_prefilled_tokens` counts only what this engine actually ran, so on a prefix-cache
+   * hit the two together — not `num_prefilled_tokens` alone — give a chunk's offset into
+   * the prompt. That offset is what indexes `Request::mrope_position_ids`; nothing else
+   * currently needs absolute prompt positions, which is why the gap went unnoticed.
+   */
+  int64_t num_prefix_cached_tokens = 0;
   /*! \brief The number of tokens that need to be processed in the next decoding. */
   int num_tokens_for_next_decode = 0;
   /*! \brief Whether retokenization is needed in the next decoding. When the jump-forward decoding

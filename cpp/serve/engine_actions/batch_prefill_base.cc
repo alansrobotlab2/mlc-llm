@@ -514,6 +514,29 @@ void BatchPrefillBaseActionObj::UpdateRequestStateEntriesWithSampleResults(
   }
 }
 
+Optional<Tensor> BatchPrefillBaseActionObj::BuildMRoPEPositions(
+    const std::vector<PrefillInput>& prefill_inputs, const std::vector<int>& prefill_lengths,
+    const Model& model, int model_id) {
+  if (!model->RequiresMRoPEPositions()) {
+    return std::nullopt;
+  }
+  TVM_FFI_ICHECK_EQ(prefill_inputs.size(), prefill_lengths.size());
+  std::vector<RequestStateEntry> rsentries;
+  std::vector<int64_t> offsets;
+  rsentries.reserve(prefill_inputs.size());
+  offsets.reserve(prefill_inputs.size());
+  for (size_t i = 0; i < prefill_inputs.size(); ++i) {
+    const RequestStateEntry& rsentry = prefill_inputs[i].rsentry;
+    const RequestModelState& mstate = rsentry->mstates[model_id];
+    // The caller has already counted this chunk into `num_prefilled_tokens`, so back it
+    // out; and add whatever the prefix cache supplied, which never passed through there.
+    offsets.push_back(mstate->num_prefilled_tokens + mstate->num_prefix_cached_tokens -
+                      prefill_lengths[i]);
+    rsentries.push_back(rsentry);
+  }
+  return serve::BuildMRoPEPositions(rsentries, offsets, prefill_lengths, model);
+}
+
 std::vector<int32_t> BatchPrefillBaseActionObj::GetConcatPrefillInputData(
     const RequestModelState& mstate) {
   std::vector<int32_t> tokens;

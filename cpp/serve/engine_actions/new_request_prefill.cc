@@ -144,8 +144,11 @@ class NewRequestPrefillActionObj : public BatchPrefillBaseActionObj {
       // history-slot scatter cost on workloads that won't reuse it.
       bool cache_prefill = estate->prefix_cache->Mode() != PrefixCacheMode::kDisable &&
                            models_[model_id]->IsCachePrefillSupported();
-      Tensor logits = models_[model_id]->BatchPrefill(embeddings, request_internal_ids,
-                                                      prefill_lengths, cache_prefill);
+      Optional<Tensor> mrope_positions =
+          BuildMRoPEPositions(prefill_inputs, prefill_lengths, models_[model_id], model_id);
+      Tensor logits =
+          models_[model_id]->BatchPrefill(embeddings, request_internal_ids, prefill_lengths,
+                                          cache_prefill, mrope_positions);
       RECORD_EVENT(trace_recorder_, request_ids, "finish prefill");
       TVM_FFI_ICHECK_EQ(logits->ndim, 3);
       TVM_FFI_ICHECK_EQ(logits->shape[0], 1);
@@ -364,6 +367,10 @@ class NewRequestPrefillActionObj : public BatchPrefillBaseActionObj {
       if (result.prefilled_offset) {
         for (int i = 0; i < rsentry->mstates.size(); ++i) {
           PopPrefillInputData(rsentry->mstates[i], result.prefilled_offset);
+          // These tokens are in the cache but were never prefilled here, so they do not
+          // reach `num_prefilled_tokens`. Anything that needs a chunk's absolute offset
+          // into the prompt — mRoPE positions — must add them back.
+          rsentry->mstates[i]->num_prefix_cached_tokens += result.prefilled_offset;
         }
       }
       // Update max prefill length
