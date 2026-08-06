@@ -228,7 +228,11 @@ class ImageData(Data):
         """
         import numpy as np
 
-        from mlc_llm.model.qwen3_5_vl.qwen3_5_vl_image import preprocess_image
+        from mlc_llm.model.qwen3_5_vl.qwen3_5_vl_image import (
+            QWEN3_VL_MAX_PIXELS,
+            QWEN3_VL_MIN_PIXELS,
+            preprocess_image,
+        )
 
         vision_cfg = config["model_config"]["vision_config"]
         pos_embed_weight = _load_qwen3_vl_pos_embed(config)
@@ -241,6 +245,10 @@ class ImageData(Data):
             vision_hidden_size=int(vision_cfg["hidden_size"]),
             vision_num_heads=int(vision_cfg["num_heads"]),
             num_position_embeddings=int(vision_cfg.get("num_position_embeddings", 2304)),
+            # `gen_config` stamps these from `preprocessor_config.json`; a config built
+            # before that existed falls back to the same values it would have used.
+            min_pixels=int(vision_cfg.get("min_pixels", QWEN3_VL_MIN_PIXELS)),
+            max_pixels=int(vision_cfg.get("max_pixels", QWEN3_VL_MAX_PIXELS)),
         )
         embed_size = pre.num_image_tokens(int(vision_cfg["spatial_merge_size"]))
         return ImageData(

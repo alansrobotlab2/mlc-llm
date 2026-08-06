@@ -1,6 +1,6 @@
 # Vision for Qwen3.6-35B-A3B in MLC-LLM — status and handoff
 
-**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`6b52b73f` (10)
+**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`HEAD` (12)
 **Companion docs:** [workplan-cuda-13.md](workplan-cuda-13.md) §24–§24.9 (measurements and traps),
 [.claude/plans/phase10-vision-input.md](.claude/plans/phase10-vision-input.md) (original design, R-numbers)
 
@@ -13,15 +13,16 @@ The `Qwen/Qwen3.6-35B-A3B` checkpoint was always multimodal and MLC had been com
 `qwen3_5_moe_vl` is built, converted, compiled, and gated: the 27-block vision tower matches HF
 within 1.97× of the measured fp16 precision floor, and end to end the model's implementation is
 **exact** — proven by an unquantized 0.8B control scoring 184/184 teacher-forced at logit
-correlation 0.99995 on the identical code path. All three serving blockers are now fixed
-(`ImageData`, `Model::ImageEmbed`, and mRoPE through prefill and decode): the 0.8B VL answers a
-real image through the engine. That last result is **coherence, not parity** — the engine has not
-yet been held against the teacher-forced reference, which is what gate 6 still asks for. What
-remains before an ordinary client can send the request at all is the VL chat template (**B5**),
-and before concurrent clients can, prefix-cache safety across differing mRoPE deltas (**B4**).
+correlation 0.99995 on the identical code path. All three serving blockers are fixed
+(`ImageData`, `Model::ImageEmbed`, and mRoPE through prefill and decode), and **an ordinary
+OpenAI-shaped request now works**: `qwen3_5_vl` renders a message with an `image_url` part
+byte-exactly against HF's own chat template, and the 0.8B answers it through `MLCEngine`. That
+last result is **coherence, not parity** — the engine has not yet been held against the
+teacher-forced reference, which is what gate 6 still asks for. Before *concurrent* clients can be
+served, prefix-cache safety across differing mRoPE deltas (**B4**) still has to hold.
 
-**Bottom line: the model is correct, measurable, and servable — but only to a caller that
-assembles the prompt itself, and its serving path is proven coherent rather than exact.**
+**Bottom line: the model is correct, measurable, and servable to an ordinary client — but its
+serving path is proven coherent rather than exact.**
 
 ---
 
@@ -41,7 +42,8 @@ assembles the prompt itself, and its serving path is proven coherent rather than
 | mRoPE through prefill and decode | ✅ **B3 done** — computed at admission, sliced per chunk, forwarded into the model |
 | Text-only 35B unaffected | ✅ exported IR **byte-identical** across 69,250 lines pre/post change |
 | **Serving through the engine** | ✅ **the 0.8B VL answers an image end to end** — coherence only, parity through the engine is still gate 6 (§5.4) |
-| VL chat template (`<\|vision_start\|>` emission) | ❌ **B5** — prompts must still be assembled by hand |
+| VL chat template | ✅ **B5 done** — `qwen3_5_vl` / `qwen3_5_vl_nothink`, **byte-exact vs HF's `chat_template.jinja`** |
+| Image pixel budget in the config | ✅ **B5** — `min_pixels` / `max_pixels` from `preprocessor_config.json`; a 4K image was losing 8.7× of its grid (§6.14) |
 | Prefix-cache safety across differing mRoPE deltas | ❌ **B4** |
 | Video | ❌ not started |
 
@@ -53,7 +55,7 @@ SNAP=$(python3 -c "import glob;print(glob.glob('$HOME/.cache/huggingface/hub/mod
 python -m mlc_llm convert_weight "$SNAP" --quantization q4f16_1 \
   --model-type qwen3_5_moe_vl --device cuda:0 -o dist/qwen3_6-35B-A3B-vl-q4f16_1
 python -m mlc_llm gen_config "$SNAP" --quantization q4f16_1 --model-type qwen3_5_moe_vl \
-  --conv-template qwen3_5 --output dist/qwen3_6-35B-A3B-vl-q4f16_1
+  --conv-template qwen3_5_vl --output dist/qwen3_6-35B-A3B-vl-q4f16_1
 MLC_MOE_GEMM_V2=1 python -m mlc_llm compile \
   dist/qwen3_6-35B-A3B-vl-q4f16_1/mlc-chat-config.json \
   --device cuda --opt "flashinfer=1;cublas_gemm=1;cudagraph=1" \
@@ -75,12 +77,22 @@ python scripts/vl_teacher_forced_gate.py                       # 35B, defaults
 python scripts/vl_teacher_forced_gate.py --model-dir dist/qwen3_5-0.8B-vl-q0f16 \
   --lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl3.so --cache reference_outputs_vl5.pt
 
-# serving end to end through the engine, with a real image  (B3's gate; coherence only)
+# serving end to end through the engine, as an ordinary chat completion  (B3 + B5)
+python scripts/vl_serve_smoke.py --prompt-only   # the template check alone — no GPU, ~5 s
 python scripts/vl_serve_smoke.py --repeat 2      # repeat 2 makes the second run hit the radix cache
+python scripts/vl_serve_smoke.py --nothink --max-tokens 60   # one-line answer instead of reasoning
 python scripts/vl_serve_smoke.py --text-only     # same lib must still serve plain text
 
-# mRoPE positions vs HF (no GPU, no model)
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_position_ids_vs_hf.py -q
+# the chat template vs HF's own chat_template.jinja   (THE gate for B5; no GPU, no tower)
+python tests/multimodal/test_vl_chat_template_vs_hf.py
+
+# preprocessor vs HF, including the resize budget on a 4K image (no GPU)
+python tests/multimodal/test_preproc_parity.py
+
+# mRoPE positions vs HF, and the vision-start marker guard (no GPU, no model)
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_position_ids_vs_hf.py \
+  tests/multimodal/test_mrope_payload_marker_check.py \
+  tests/python/conversation_template/test_qwen3_5_vl_template.py -q
 
 # tower cost, no compile
 python scripts/vit_tower_bench.py --config 35B
@@ -163,11 +175,10 @@ ranking is not.
 
 | # | | why here |
 |---|---|---|
-| 1 | **§5.3 B5 — chat template** | the only thing between here and a request an ordinary client can send; also unblocks the 35B gate |
-| 2 | **§5.4 gate 6, numerical half** | serving is coherent but not yet proven bit-comparable; do this before building anything on top of it |
-| 3 | **§5.2 B4 — prefix-cache delta-keying** | correctness gate, and invisible under `prefix_cache_mode=disable` |
-| 4 | **§5.4 gate 7 — `mlc_llm serve` the 35B** | needs 1 and 3 to be meaningful |
-| 5 | §5.5 video, §5.6 perf | additive, off the correctness path |
+| 1 | **§5.4 gate 6, numerical half** ⬅ **START HERE** | serving is coherent but not yet proven bit-comparable; do this before building anything on top of it |
+| 2 | **§5.2 B4 — prefix-cache delta-keying** | correctness gate, and invisible under `prefix_cache_mode=disable` |
+| 3 | **§5.4 gate 7 — `mlc_llm serve` the 35B** | now unblocked by B5; needs 2 to be meaningful for concurrent clients |
+| 4 | §5.5 video, §5.6 perf | additive, off the correctness path |
 
 ### 5.1 B3: mRoPE through the engine — ✅ **DONE**
 
@@ -224,27 +235,42 @@ should have happened at all*. `vl_serve_smoke.py --repeat 2` passes, but both ru
 image and therefore the same delta — it proves the arithmetic, not the keying. The failing case
 to construct is two requests with **different** images and a shared literal token prefix.
 
-### 5.3 B5: chat template and config surface ⬅ **START HERE**
+### 5.3 B5: chat template and config surface — ✅ **DONE**
 
-Now the only thing between here and a request an ordinary client can send. No VL conversation
-template exists — [conversation_template/qwen3_5.py](python/mlc_llm/conversation_template/qwen3_5.py)
-has no image handling, and the 35B build currently uses `--conv-template qwen3_5`. Add
-`qwen3_5_vl` emitting `<|vision_start|>` + `<|image_pad|>` × `embed_size` + `<|vision_end|>`, with
-the count taken from the preprocessor so it always matches the tower (**R-6**). Surface
-`image_token_id`, `patch_size`, `spatial_merge_size` and the pixel budget into
-`mlc-chat-config.json` via `gen_config.py`.
+An ordinary OpenAI-shaped request with an `image_url` part now serves. `qwen3_5_vl` and
+`qwen3_5_vl_nothink` are registered, and `dist/qwen3_5-0.8B-vl-q0f16` and
+`dist/qwen3_6-35B-A3B-vl-q4f16_1` have both been regenerated onto them — the config diff is
+exactly the template plus the pixel budget, so the existing `lib_vl*.so` are untouched.
 
-The off-by-one hazard is now partly caught rather than silent: `compute_mrope_payload` raises
-when the number of `<|vision_start|>`-marked images in the prompt does not equal the number the
-request carries. mRoPE locates images by that marker (HF's rule) and a template that omits it
-does not error — it lays the image out as plain text and decodes into something plausible.
-The count of pad tokens itself is still unchecked; assert it in the template.
+| step | where |
+|---|---|
+| Bracket the image | `image_prefix` / `image_suffix` on [conversation_protocol.py](python/mlc_llm/protocol/conversation_protocol.py); the defaults reproduce llava's old unconditional trailing newline |
+| The two templates | [conversation_template/qwen3_5_vl.py](python/mlc_llm/conversation_template/qwen3_5_vl.py) |
+| Pixel budget into the config | `_gen_vision_preproc_config` in [gen_config.py](python/mlc_llm/interface/gen_config.py) → `model_config.vision_config.{min,max}_pixels` |
+| Budget honoured at admission | `preprocess_image(..., min_pixels, max_pixels)`, read from the shipped config by both [data.py](python/mlc_llm/serve/data.py) and `validate.py` |
 
-Until B5 lands, a VL prompt must be assembled by hand as
-`[TokenData(prefix ending in <|vision_start|>), ImageData, TokenData(suffix)]` — the engine
-expands the `ImageData` to `embed_size` slots on both the embedding and the mRoPE side, so no
-literal `<|image_pad|>` tokens are needed. **`scripts/vl_serve_smoke.py` is that scaffolding,
-working** — read it for the exact token layout, and delete it once `qwen3_5_vl` exists.
+**No literal `<|image_pad|>` is emitted.** The engine expands the `ImageData` to `embed_size`
+slots on both the embedding and the mRoPE side, so writing the run would double-count it — and
+the count is a property of the image's resolved grid, not of the architecture, so it could not
+have been a template string anyway. `<|vision_start|>` *is* emitted, and is load-bearing: mRoPE
+locates images by it.
+
+`image_token_id`, `patch_size` and `spatial_merge_size` were already in `model_config`; only the
+pixel budget was missing, and its absence was not cosmetic — see §6.14.
+
+**The gate is `tests/multimodal/test_vl_chat_template_vs_hf.py`**, which renders through the MLC
+template, substitutes the pad run back in for the `ImageData`, and compares against HF's
+`apply_chat_template` + processor expansion. Both variants match **byte for byte**, which also
+retires the open question above: if the template and the tower disagreed on how many slots an
+image occupies, the two strings would differ by exactly that many pad tokens. `qwen3_5_vl` matches
+`enable_thinking=True` and `qwen3_5_vl_nothink` matches `enable_thinking=False`.
+
+`scripts/vl_serve_smoke.py` was rewritten rather than deleted: it now renders through the template
+and diffs the result token-for-token against the hand-assembled layout B3 was proven on
+(`--prompt-only` does this in ~5 s with no GPU), then sends the same message as an ordinary
+`engine.chat.completions.create`. On the cat fixture with `--nothink`: *"A snowshoe hare is in this
+picture."* — wrong animal, but a 0.8B, and the image is plainly reaching it; with `--text-only` the
+same lib on the same query correctly answers that it cannot see a picture, which is the control.
 
 ### 5.4 Gates 6 and 7 — the proof that serving works
 
@@ -258,7 +284,12 @@ working** — read it for the exact token layout, and delete it once `qwen3_5_vl
    would still read fine. This is the real gate 6.
 7. **`mlc_llm serve` the 35B VL**, POST an OpenAI request with an `image_url` part, confirm a
    coherent description; then multi-image; then concurrent requests with *different* images —
-   which is where B4's delta-keyed radix either holds or does not.
+   which is where B4's delta-keyed radix either holds or does not. B5 unblocks this: the REST
+   server runs on the Python `AsyncMLCEngine`, which goes through `Conversation.as_prompt`, so it
+   takes the same path `vl_serve_smoke.py` just exercised. (The C++ `JSONFFIEngine` does **not** —
+   its `image_url` branch is llava-shaped, deriving `embed_size` from a fixed `image_size`, and it
+   ignores `image_prefix`/`image_suffix`. It cannot serve a dynamic-resolution model at all, and
+   was left alone.)
 
 ### 5.5 C: video
 
@@ -322,6 +353,22 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
 13. **Engine startup on the 0.8B VL is ~90 s before the first log line appears.** Two runs were
     abandoned as hangs that were merely loading. Run these to a file in the background and poll
     rather than waiting on a foreground timeout.
+14. **The image resize budget lives in `preprocessor_config.json`, which `gen_config` never read.**
+    `smart_resize` faithfully mirrors HF's *Qwen2-VL* defaults (min 3136 / max 1003520); Qwen3-VL
+    ships 65536 / **16777216**, a 16.7× higher ceiling. A 3840×2160 image was therefore resized to
+    a (46, 82) grid — **943 LM tokens where HF produces 8160**, an 8.7× loss of visual detail with
+    nothing raising. It never surfaced because the cat fixture is 645120 px, which sits between
+    *both* floors and *both* ceilings, so every gate agreed whichever budget was in force.
+    `test_preproc_parity.py` now checks a 4K image too.
+15. **`ConvTemplateRegistry.get_conv_template` returns the registry's own object, not a copy.**
+    Appending messages to it leaks into every later caller. The engine already
+    `model_copy(deep=True)`s per request; test code and scripts must do the same, and the existing
+    `tests/python/conversation_template/` suite has 11 pre-existing failures that look like this.
+16. **The B3 scaffolding's assistant prefix was one newline short of HF's.** Its hand-written
+    `<think>\n\n</think>\n` omits the trailing separator that HF's jinja emits, so the shipped
+    template is *more* faithful than the string it replaced — and the 0.8B's greedy answer changes
+    ("A cat" → "A snowshoe hare") on that one token. Compare prompts against
+    `apply_chat_template`, not against earlier hand-assembly.
 
 ---
 
@@ -329,8 +376,11 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
 
 **New:**
 `python/mlc_llm/model/qwen3_5_moe_vl/{__init__,qwen3_5_moe_vl_model,qwen3_5_moe_vl_loader}.py` ·
+`python/mlc_llm/conversation_template/qwen3_5_vl.py` ·
 `scripts/{vit_tower_bench,vit_tower_parity,vl_teacher_forced_gate,vl_serve_smoke}.py` ·
-`tests/multimodal/test_mrope_position_ids_vs_hf.py`
+`tests/multimodal/{test_mrope_position_ids_vs_hf,test_mrope_payload_marker_check,
+test_vl_chat_template_vs_hf}.py` ·
+`tests/python/conversation_template/test_qwen3_5_vl_template.py`
 
 **Changed:**
 `python/mlc_llm/model/qwen3_5_moe/{qwen3_5_moe_model,qwen3_5_moe_loader}.py` (position_ids thread;
@@ -346,6 +396,11 @@ loader) ·
 `cpp/serve/{engine.cc,threaded_engine.cc}` (packed `create_request`) ·
 `cpp/serve/engine_actions/{action_commons.h,action_commons.cc,batch_prefill_base.h,
 batch_prefill_base.cc,new_request_prefill.cc,batch_decode.cc}` ·
+`python/mlc_llm/protocol/conversation_protocol.py` (`image_prefix` / `image_suffix`) ·
+`python/mlc_llm/conversation_template/__init__.py` (registration) ·
+`python/mlc_llm/interface/gen_config.py` (`_gen_vision_preproc_config`; template allow-list) ·
+`python/mlc_llm/model/qwen3_5_vl/qwen3_5_vl_image.py` (`min_pixels` / `max_pixels`) ·
+`tests/multimodal/test_preproc_parity.py` (4K resize-budget case) ·
 `validate.py` (fp8 in `_load_hf_vl`, `_vl_preproc_kwargs`, `--vl5-cache`, `_has_fn` batch fallback)
 
 **Incidental fix:** `ImageData.__init__` set `self.embed_size` before establishing the handle and
@@ -368,3 +423,5 @@ tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` const
 | `76092008` | B3 part 1 — `Request` carries the mRoPE payload |
 | `4271cf28` | B3 part 2 — payload computed at admission, crosses the `create_request` FFI |
 | `6b52b73f` | B3 parts 3+4 — sliced per chunk, forwarded into the model; **the 0.8B VL serves an image** |
+| `878b5eb6` | docs — gameplan brought up to date; serving smoke test landed |
+| *HEAD* | B5 — VL chat template, byte-exact vs HF; pixel budget surfaced; **an ordinary client request serves** |

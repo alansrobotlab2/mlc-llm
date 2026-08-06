@@ -137,8 +137,47 @@ def main() -> int:
     ok &= _diff("rotary_cos",   out.rotary_cos,   hf_cos,           tol=2e-3)
     ok &= _diff("rotary_sin",   out.rotary_sin,   hf_sin,           tol=2e-3)
 
+    ok &= _check_pixel_budget(processor, vc)
+
     print(f"\n[preproc] OVERALL: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
+
+
+def _check_pixel_budget(processor, vc) -> bool:
+    """The resize budget must be Qwen3-VL's, not the Qwen2-VL constant it defaults to.
+
+    The cat fixture is 645120 px — under both ceilings and over both floors, so it
+    agrees whichever budget is used and proves nothing about this. A large image does
+    not: at the Qwen2-VL default (1003520) it is downsampled and lands on a smaller
+    grid than HF produces, which changes the *token count* rather than raising. The
+    check is on grid_thw alone, so it needs the processor but not the model.
+    """
+    print("\n[preproc] === pixel budget ===")
+    from PIL import Image
+
+    # 3840x2160 = 8294400 px: over the Qwen2-VL ceiling, under Qwen3-VL's 16777216.
+    large = Image.fromarray(
+        np.random.default_rng(0).integers(0, 256, (2160, 3840, 3), dtype=np.uint8)
+    )
+    hf_grid = processor(text=["dummy"], images=[large], return_tensors="pt")["image_grid_thw"]
+    hf_grid = tuple(hf_grid[0].tolist())
+
+    out = preprocess_image(
+        np.asarray(large, dtype=np.uint8),
+        patch_size=vc.patch_size,
+        temporal_patch_size=vc.temporal_patch_size,
+        spatial_merge_size=vc.spatial_merge_size,
+        vision_hidden_size=vc.hidden_size,
+        vision_num_heads=vc.num_heads,
+        num_position_embeddings=vc.num_position_embeddings,
+        pos_embed_weight=np.zeros((vc.num_position_embeddings, vc.hidden_size), np.float32),
+    )
+    match = tuple(out.image_grid_thw) == hf_grid
+    print(
+        f"  grid_thw@3840x2160 [{'PASS' if match else 'FAIL'}]  "
+        f"ours={out.image_grid_thw}  ref={hf_grid}"
+    )
+    return match
 
 
 if __name__ == "__main__":

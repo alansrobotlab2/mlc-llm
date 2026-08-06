@@ -895,6 +895,11 @@ def _vl_preproc_kwargs(model_dir) -> dict:
     """
     import json as _json
 
+    from mlc_llm.model.qwen3_5_vl.qwen3_5_vl_image import (
+        QWEN3_VL_MAX_PIXELS,
+        QWEN3_VL_MIN_PIXELS,
+    )
+
     with open(Path(model_dir) / "mlc-chat-config.json", encoding="utf-8") as f:
         vc = _json.load(f)["model_config"]["vision_config"]
     return {
@@ -904,6 +909,11 @@ def _vl_preproc_kwargs(model_dir) -> dict:
         "vision_hidden_size": int(vc["hidden_size"]),
         "vision_num_heads": int(vc["num_heads"]),
         "num_position_embeddings": int(vc.get("num_position_embeddings", 2304)),
+        # Read from the built model for the same reason as the geometry above: the
+        # resize budget decides the token count, so the harness must resolve it the
+        # way serving does or the two compare different grids.
+        "min_pixels": int(vc.get("min_pixels", QWEN3_VL_MIN_PIXELS)),
+        "max_pixels": int(vc.get("max_pixels", QWEN3_VL_MAX_PIXELS)),
     }
 
 

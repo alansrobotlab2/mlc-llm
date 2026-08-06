@@ -29,6 +29,15 @@ import numpy as np
 QWEN_IMAGE_MEAN = np.array([0.5, 0.5, 0.5], dtype=np.float32)
 QWEN_IMAGE_STD = np.array([0.5, 0.5, 0.5], dtype=np.float32)
 
+# Qwen3-VL's own resize budget, from `preprocessor_config.json`'s
+# ``size.shortest_edge`` / ``size.longest_edge``. It is NOT the Qwen2-VL constant that
+# `smart_resize` defaults to — the ceiling is 16.7x higher (16777216 vs 1003520), so a
+# large image that HF keeps at full grid would be silently downsampled by the Qwen2-VL
+# default. Small images (the cat fixture is 645120 px) sit between both floors and both
+# ceilings, which is why this never showed up in the parity gates.
+QWEN3_VL_MIN_PIXELS = 65536
+QWEN3_VL_MAX_PIXELS = 16777216
+
 
 @dataclasses.dataclass
 class Qwen3VLPreprocOutput:
@@ -85,6 +94,8 @@ def preprocess_image(
     num_position_embeddings: int = 2304,
     pos_embed_weight: np.ndarray = None,  # (num_position_embeddings, vision_hidden_size)
     rope_theta: float = 10000.0,
+    min_pixels: int = QWEN3_VL_MIN_PIXELS,
+    max_pixels: int = QWEN3_VL_MAX_PIXELS,
 ) -> Qwen3VLPreprocOutput:
     """Single-image preprocessor. Defers learned-pos-embed lookup to the caller
     (pos_embed_weight comes from the loaded HF visual.pos_embed.weight).
@@ -93,6 +104,10 @@ def preprocess_image(
         rgb_image: ``(H, W, 3)`` uint8 array.
         pos_embed_weight: ``(num_position_embeddings, vision_hidden_size)`` fp16/fp32
             learned pos embed grid. The vision config defaults to 48×48 = 2304.
+        min_pixels / max_pixels: the resize budget. Defaults are Qwen3-VL's, and
+            serving overrides them from the shipped config so one number governs
+            both — they live in ``preprocessor_config.json``, not ``config.json``,
+            and getting them wrong changes the *token count* rather than raising.
     Returns:
         ``Qwen3VLPreprocOutput`` with all four tensors populated as fp16.
     """
@@ -100,7 +115,7 @@ def preprocess_image(
         raise ValueError(f"expected (H, W, 3) RGB, got {rgb_image.shape}")
     h0, w0 = rgb_image.shape[:2]
     factor = patch_size * spatial_merge_size  # 32 for 0.8B
-    h, w = smart_resize(h0, w0, factor)
+    h, w = smart_resize(h0, w0, factor, min_pixels=min_pixels, max_pixels=max_pixels)
 
     # Match HF Qwen2VLImageProcessorFast: torchvision BICUBIC + antialias=True
     # on a (3, H, W) uint8 tensor. PIL.Image.resize(BICUBIC) does NOT antialias

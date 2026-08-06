@@ -86,6 +86,41 @@ def json2rwkv_tokenizer(vocab: Path, out: Path) -> None:
         msgpack.pack(idx2token, f)
 
 
+def _gen_vision_preproc_config(config: Path, mlc_chat_config: MLCChatConfig) -> None:
+    """Carry the image preprocessor's resize budget into `mlc-chat-config.json`.
+
+    A dynamic-resolution vision model resizes each image to a pixel budget before
+    patching it, and that budget decides how many LM token slots the image occupies.
+    It lives in `preprocessor_config.json` (`size.shortest_edge` / `size.longest_edge`),
+    which `gen_config` otherwise never reads — so without this the serving-side
+    preprocessor falls back to a built-in default. That failure mode is silent: the
+    image is simply laid out on a different grid than HF would use, and nothing
+    disagrees loudly enough to raise.
+
+    Stamped into `model_config.vision_config` next to `patch_size` and
+    `spatial_merge_size`, which is where every consumer already looks.
+    """
+    vision_config = mlc_chat_config.field_model_config.get("vision_config")
+    if vision_config is None:
+        return
+    preprocessor_config = config.parent / "preprocessor_config.json"
+    if not preprocessor_config.exists():
+        logger.info("%s image preprocessor config: %s", NOT_FOUND, preprocessor_config)
+        return
+    with preprocessor_config.open("r", encoding="utf-8") as in_file:
+        size = json.load(in_file).get("size", {})
+    # HF names them by edge; `smart_resize` takes them as pixel counts. The mapping is
+    # `Qwen2VLImageProcessor.__init__`'s: shortest_edge -> min_pixels, longest -> max.
+    for mlc_key, hf_key in (("min_pixels", "shortest_edge"), ("max_pixels", "longest_edge")):
+        if hf_key in size:
+            vision_config[mlc_key] = int(size[hf_key])
+            logger.info(
+                "[preprocessor_config.json] Setting vision_config.%s: %s",
+                bold(mlc_key),
+                vision_config[mlc_key],
+            )
+
+
 def gen_config(
     config: Path,
     model: Model,
@@ -160,6 +195,9 @@ def gen_config(
                     )
         else:
             logger.info("%s %s: %s", NOT_FOUND, generation_config_filename, generation_config)
+
+    # Step 2.5. Load the image preprocessor's resize budget for a vision model.
+    _gen_vision_preproc_config(config, mlc_chat_config)
 
     # Step 3. Copy tokenizer configuration
     # 3.1. Copy over the files and populate mlc_chat_config
@@ -356,4 +394,6 @@ CONV_TEMPLATES = {
     "qwen3",
     "qwen3_5",
     "qwen3_5_nothink",
+    "qwen3_5_vl",
+    "qwen3_5_vl_nothink",
 }

@@ -73,6 +73,14 @@ class Conversation(BaseModel):
     # The separator between the role and empty contents.
     role_empty_sep: str = ""
 
+    # The strings that bracket an image in the rendered prompt. The engine replaces the
+    # image itself with `embed_size` embedding slots, so these carry only the markers the
+    # model was trained to see around them. Qwen3-VL needs `<|vision_start|>` here and
+    # nothing else, because mRoPE *locates* images by that token; the defaults reproduce
+    # the previous unconditional trailing newline that llava and phi3_v were built on.
+    image_prefix: str = ""
+    image_suffix: str = "\n"
+
     # The stop criteria
     stop_str: List[str] = Field(default_factory=lambda: [])  # noqa: UP006
     stop_token_ids: List[int] = Field(default_factory=lambda: [])  # noqa: UP006
@@ -188,8 +196,11 @@ class Conversation(BaseModel):
                 elif item["type"] == "image_url":
                     assert config is not None, "Model config is required"
                     image_url = _get_url_from_item(item)
+                    if self.image_prefix != "":
+                        message_list.append(self.image_prefix)
                     message_list.append(data.ImageData.from_url(image_url, config))
-                    message_list.append("\n")
+                    if self.image_suffix != "":
+                        message_list.append(self.image_suffix)
                 else:
                     raise ValueError(f"Unsupported content type: {item['type']}")
 
