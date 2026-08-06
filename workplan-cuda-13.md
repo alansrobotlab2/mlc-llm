@@ -6276,5 +6276,8 @@ instrument for the 0.8B (short answers, 184/184) and the wrong one here.
 
 > **Vision work has its own handoff doc: [qwen35_vision.md](qwen35_vision.md).** §24–§24.9 above
 > are the measurements and the traps; that file is the status, the reproduce-it commands, the
-> ranked remaining work (B3 plumbing → B4 radix delta-keying → B5 chat template → the two serving
-> gates → video) and the file inventory. Start there for anything multimodal.
+> ranked remaining work and the file inventory. Start there for anything multimodal.
+>
+> As of `6b52b73f`, **B3 (mRoPE through the engine) is done and the 0.8B VL serves an image**
+> (`scripts/vl_serve_smoke.py`). What remains: B5 chat template → gate 6's numerical half →
+> B4 radix delta-keying → the 35B serving gate → video.

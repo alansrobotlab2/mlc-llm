@@ -1,6 +1,6 @@
 # Vision for Qwen3.6-35B-A3B in MLC-LLM — status and handoff
 
-**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-05 · **Commits:** `8806349a`..`HEAD` (10)
+**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`6b52b73f` (10)
 **Companion docs:** [workplan-cuda-13.md](workplan-cuda-13.md) §24–§24.9 (measurements and traps),
 [.claude/plans/phase10-vision-input.md](.claude/plans/phase10-vision-input.md) (original design, R-numbers)
 
@@ -15,11 +15,13 @@ within 1.97× of the measured fp16 precision floor, and end to end the model's i
 **exact** — proven by an unquantized 0.8B control scoring 184/184 teacher-forced at logit
 correlation 0.99995 on the identical code path. All three serving blockers are now fixed
 (`ImageData`, `Model::ImageEmbed`, and mRoPE through prefill and decode): the 0.8B VL answers a
-real image through the engine. What remains before an ordinary client can send that request is
-the VL chat template (**B5**) and prefix-cache safety across differing mRoPE deltas (**B4**).
+real image through the engine. That last result is **coherence, not parity** — the engine has not
+yet been held against the teacher-forced reference, which is what gate 6 still asks for. What
+remains before an ordinary client can send the request at all is the VL chat template (**B5**),
+and before concurrent clients can, prefix-cache safety across differing mRoPE deltas (**B4**).
 
 **Bottom line: the model is correct, measurable, and servable — but only to a caller that
-assembles the prompt itself.**
+assembles the prompt itself, and its serving path is proven coherent rather than exact.**
 
 ---
 
@@ -34,10 +36,11 @@ assembles the prompt itself.**
 | Vision tower correctness | ✅ 1.97× / 1.73× of the measured fp16 floor (0.8B control 2.18× / 2.34×) |
 | End-to-end correctness | ✅ implementation exact — see §4 |
 | mRoPE position ids | ✅ `get_mrope_position_ids` matches HF **exactly**, regression-tested |
-| `ImageData` for dynamic resolution | ✅ carries `pixel_values` + `{pos_embeds, rotary_cos, rotary_sin}`, derived token count |
+| `ImageData` for dynamic resolution | ✅ carries `pixel_values` + `{pos_embeds, rotary_cos, rotary_sin}` + `grid_thw`, derived token count |
 | `Model::ImageEmbed` | ✅ branches; llava/phi3v leg untouched |
+| mRoPE through prefill and decode | ✅ **B3 done** — computed at admission, sliced per chunk, forwarded into the model |
 | Text-only 35B unaffected | ✅ exported IR **byte-identical** across 69,250 lines pre/post change |
-| **Serving through the engine** | ✅ **the 0.8B VL answers an image end to end** — §5.1 |
+| **Serving through the engine** | ✅ **the 0.8B VL answers an image end to end** — coherence only, parity through the engine is still gate 6 (§5.4) |
 | VL chat template (`<\|vision_start\|>` emission) | ❌ **B5** — prompts must still be assembled by hand |
 | Prefix-cache safety across differing mRoPE deltas | ❌ **B4** |
 | Video | ❌ not started |
@@ -71,6 +74,10 @@ python scripts/vit_tower_parity.py --config 0.8B
 python scripts/vl_teacher_forced_gate.py                       # 35B, defaults
 python scripts/vl_teacher_forced_gate.py --model-dir dist/qwen3_5-0.8B-vl-q0f16 \
   --lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl3.so --cache reference_outputs_vl5.pt
+
+# serving end to end through the engine, with a real image  (B3's gate; coherence only)
+python scripts/vl_serve_smoke.py --repeat 2      # repeat 2 makes the second run hit the radix cache
+python scripts/vl_serve_smoke.py --text-only     # same lib must still serve plain text
 
 # mRoPE positions vs HF (no GPU, no model)
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_position_ids_vs_hf.py -q
@@ -151,6 +158,17 @@ attempted.
 
 ## 5. What remains — ranked
 
+**Do them in this order.** The section numbers are historical (B-numbers from phase10); the
+ranking is not.
+
+| # | | why here |
+|---|---|---|
+| 1 | **§5.3 B5 — chat template** | the only thing between here and a request an ordinary client can send; also unblocks the 35B gate |
+| 2 | **§5.4 gate 6, numerical half** | serving is coherent but not yet proven bit-comparable; do this before building anything on top of it |
+| 3 | **§5.2 B4 — prefix-cache delta-keying** | correctness gate, and invisible under `prefix_cache_mode=disable` |
+| 4 | **§5.4 gate 7 — `mlc_llm serve` the 35B** | needs 1 and 3 to be meaningful |
+| 5 | §5.5 video, §5.6 perf | additive, off the correctness path |
+
 ### 5.1 B3: mRoPE through the engine — ✅ **DONE**
 
 All four steps landed. The 0.8B VL now answers a real image through `SyncMLCEngine`
@@ -185,7 +203,7 @@ has a VL lib to drive.
 the engine always routes through `batch_prefill` for it
 ([model.cc:375](cpp/serve/model.cc#L375)). `validate.py` already falls back via `_has_fn`.
 
-### 5.2 B4: prefix-cache correctness — treat as a gate, not a detail
+### 5.2 B4: prefix-cache correctness — treat as a gate, not a detail *(do 3rd)*
 
 `rope_mode = NONE` means K is stored **pre-rotated**.
 
@@ -198,6 +216,13 @@ the engine always routes through `batch_prefill` for it
 This is the same bug class as the recurrent-state gating already learned here: **invisible under
 `prefix_cache_mode=disable`, live under the default `radix`.** Gate every VL serving change under
 both.
+
+What B3 already settled, so you do not re-derive it: a cache hit's *offset arithmetic* is
+correct — `RequestModelState::num_prefix_cached_tokens` records the popped prefix, and a chunk's
+mRoPE offset is that plus `num_prefilled_tokens`. What is **not** settled is *whether the hit
+should have happened at all*. `vl_serve_smoke.py --repeat 2` passes, but both runs use the same
+image and therefore the same delta — it proves the arithmetic, not the keying. The failing case
+to construct is two requests with **different** images and a shared literal token prefix.
 
 ### 5.3 B5: chat template and config surface ⬅ **START HERE**
 
@@ -218,15 +243,19 @@ The count of pad tokens itself is still unchecked; assert it in the template.
 Until B5 lands, a VL prompt must be assembled by hand as
 `[TokenData(prefix ending in <|vision_start|>), ImageData, TokenData(suffix)]` — the engine
 expands the `ImageData` to `embed_size` slots on both the embedding and the mRoPE side, so no
-literal `<|image_pad|>` tokens are needed. See the working example in §5.4.
+literal `<|image_pad|>` tokens are needed. **`scripts/vl_serve_smoke.py` is that scaffolding,
+working** — read it for the exact token layout, and delete it once `qwen3_5_vl` exists.
 
 ### 5.4 Gates 6 and 7 — the proof that serving works
 
-6. **0.8B VL through the engine.** ✅ *Serving works.* With the hand-assembled prompt above the
-   0.8B VL answers `tests/multimodal/cat.jpeg` correctly ("A cat is in this picture."), and the
-   same lib serves a text-only prompt unchanged. Still to do: re-run the **184/184
-   teacher-forced** comparison through the engine rather than the raw VM, which is what proves
-   the engine path is numerically identical and not merely coherent.
+6. **0.8B VL through the engine.** ✅ *Serving works, coherently.* `scripts/vl_serve_smoke.py`
+   answers `tests/multimodal/cat.jpeg` correctly ("A cat is in this picture."), `--repeat 2`
+   agrees across a prefix-cache hit, and `--text-only` on the same lib still serves plain text.
+   ❌ **Still to do: the numerical half.** Re-run the **184/184 teacher-forced** comparison
+   through the engine rather than the raw VM. `vl_teacher_forced_gate.py` drives the VM
+   directly, so nothing yet proves the *engine* path is bit-comparable rather than merely
+   producing a sensible sentence — the positions could be off by a constant and the answer
+   would still read fine. This is the real gate 6.
 7. **`mlc_llm serve` the 35B VL**, POST an OpenAI request with an `image_url` part, confirm a
    coherent description; then multi-image; then concurrent requests with *different* images —
    which is where B4's delta-keyed radix either holds or does not.
@@ -278,6 +307,21 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
 10. **The fp8 reference leg needs ~40 GB.** It failed at ~20 GB free while the ROS stack
     (`alfie_bringup`, one 24.5 GB python process) was up, and succeeded at 42 GB peak once that
     exited. Check `free -g` before starting; it is a scheduling constraint, not an engineering one.
+11. **`ModelImpl::LoadModelConfigJSON` receives the whole `mlc-chat-config.json`, not the
+    nested `model_config`.** Both levels carry `vocab_size`, so a lookup for a key that only
+    exists in the nested object returns nothing and reads as "absent" rather than failing.
+    That silently left `require_mrope_positions_` false and the VL lib rejected the call with
+    "batch_prefill expects 6 arguments … but 5 were provided". The same dict is what
+    `model_config_dicts[i]` holds on the Python side, so `compute_mrope_payload` indexes
+    `["model_config"]` too — keep the two predicates reading the same level.
+12. **tvm-ffi's typed unpacking is strict on arity, so a C++ method cannot have optional
+    trailing args.** Default arguments compile fine and are then never reachable through the
+    FFI: `unpack_call` compares `nargs != num_args` and throws. Use
+    `TVM_MODULE_VTABLE_ENTRY_PACKED` and read `args.size()` yourself — that is what lets
+    `create_request` accept both the old 3-arg and the new 5-arg shape.
+13. **Engine startup on the 0.8B VL is ~90 s before the first log line appears.** Two runs were
+    abandoned as hangs that were merely loading. Run these to a file in the background and poll
+    rather than waiting on a foreground timeout.
 
 ---
 
@@ -285,7 +329,7 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
 
 **New:**
 `python/mlc_llm/model/qwen3_5_moe_vl/{__init__,qwen3_5_moe_vl_model,qwen3_5_moe_vl_loader}.py` ·
-`scripts/{vit_tower_bench,vit_tower_parity,vl_teacher_forced_gate}.py` ·
+`scripts/{vit_tower_bench,vit_tower_parity,vl_teacher_forced_gate,vl_serve_smoke}.py` ·
 `tests/multimodal/test_mrope_position_ids_vs_hf.py`
 
 **Changed:**
@@ -323,4 +367,4 @@ tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` const
 | `8ce281ab` | §24.9 — implementation exact; 5 flips are 4-bit rare-word recall |
 | `76092008` | B3 part 1 — `Request` carries the mRoPE payload |
 | `4271cf28` | B3 part 2 — payload computed at admission, crosses the `create_request` FFI |
-| *(this)* | B3 parts 3+4 — sliced per chunk, forwarded into the model; **the 0.8B VL serves an image** |
+| `6b52b73f` | B3 parts 3+4 — sliced per chunk, forwarded into the model; **the 0.8B VL serves an image** |
