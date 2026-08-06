@@ -360,11 +360,30 @@ def _load_grid_for_block(
     if block_kind == "image":
         if image_grid_thw is None:
             raise ValueError("Image grids are required for sequences with image tokens.")
+        if image_index >= len(image_grid_thw):
+            raise ValueError(
+                f"The prompt has more image blocks than image_grid_thw has rows "
+                f"({image_index + 1} > {len(image_grid_thw)})."
+            )
         grid_t, grid_h, grid_w = image_grid_thw[image_index]
         return int(grid_t), int(grid_h), int(grid_w), 0.0, image_index + 1, video_index
 
     if video_grid_thw is None:
         raise ValueError("Video grids are required for sequences with video tokens.")
+    if video_index >= len(video_grid_thw):
+        # Almost always the Qwen3.5-vs-Qwen2.5 video convention, so say so rather than
+        # letting numpy raise `IndexError: index N is out of bounds`. Qwen2.5-VL puts a
+        # whole video in ONE vision block carrying `[T, h, w]`; Qwen3.5 emits one
+        # `<|vision_start|>` per frame with a timestamp between them, so it needs T rows
+        # of `[1, h, w]` — HF does that split itself (`repeat_interleave`, then `t = 1`)
+        # and callers of this function must do it too.
+        raise ValueError(
+            f"The prompt has more video blocks than video_grid_thw has rows "
+            f"({video_index + 1} > {len(video_grid_thw)}). Qwen3.5 marks every frame with "
+            f"its own <|vision_start|>, so it needs one [1, h, w] row per frame, not a "
+            f"single [T, h, w]; Qwen2.5-VL is the convention that uses [T, h, w]. Split "
+            f"per frame before calling this."
+        )
     grid_t, grid_h, grid_w = video_grid_thw[video_index]
     second_per_grid = (
         float(second_per_grid_ts[video_index]) if second_per_grid_ts is not None else 1.0
@@ -481,7 +500,23 @@ def get_mrope_position_ids(
     video_grid_thw: Optional[np.ndarray] = None,  # noqa: UP045
     second_per_grid_ts: Optional[np.ndarray] = None,  # noqa: UP045
 ) -> Tuple[np.ndarray, np.ndarray]:  # noqa: UP006
-    """Generate 3D position IDs and deltas following Hugging Face Qwen2.5-VL."""
+    """Generate 3D position IDs and deltas following Hugging Face Qwen2.5-VL.
+
+    Images match HF's Qwen3.5 `get_rope_index` exactly as well — verified on all five
+    reference prompts — because at ``grid_t == 1`` the two conventions coincide.
+
+    **Video does not, and the difference is the caller's to bridge.** Qwen2.5-VL puts a
+    whole clip in one vision block carrying ``[T, h, w]`` and scales the T row by
+    ``second_per_grid_ts * tokens_per_second``. Qwen3.5 instead emits a timestamp and a
+    fresh ``<|vision_start|>`` per frame, so every block is ``t == 1``; HF splits
+    ``video_grid_thw`` accordingly (``repeat_interleave``, then ``t = 1``) before laying
+    out positions. Pass Qwen3.5 video as **one ``[1, h, w]`` row per frame** and this
+    function reproduces HF exactly — see `tests/multimodal/test_mrope_video_vs_hf.py`,
+    which locks that against HF's own method over 13 layouts. Two consequences of
+    ``t == 1`` everywhere: ``second_per_grid_ts`` and ``tokens_per_second`` are **inert**
+    for Qwen3.5 (the T row is just the block's start position), and the Qwen2.5 temporal
+    branch below is dead code for that family rather than the thing video needs.
+    """
 
     input_ids = np.asarray(input_ids, dtype=np.int64)
     batch, seq_len = input_ids.shape
