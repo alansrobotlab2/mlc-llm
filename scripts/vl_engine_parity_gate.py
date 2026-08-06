@@ -49,7 +49,7 @@ from mlc_llm.serve.config import EngineConfig
 from mlc_llm.serve.engine_base import compute_mrope_payload
 
 DEFAULT_MODEL_DIR = "dist/qwen3_5-0.8B-vl-q0f16"
-DEFAULT_LIB = "dist/qwen3_5-0.8B-vl-q0f16/lib_vl3.so"
+DEFAULT_LIB = "dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so"
 DEFAULT_CACHE = "reference_outputs_vl5.pt"
 TAU = 2.0
 

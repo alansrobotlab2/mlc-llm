@@ -52,7 +52,7 @@ from mlc_llm.serve import data
 from mlc_llm.serve.config import EngineConfig
 
 DEFAULT_MODEL_DIR = "dist/qwen3_5-0.8B-vl-q0f16"
-DEFAULT_LIB = "dist/qwen3_5-0.8B-vl-q0f16/lib_vl3.so"
+DEFAULT_LIB = "dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so"
 IMAGE_A = "tests/multimodal/cat.jpeg"
 IMAGE_B = "tests/multimodal/fixture_448.png"
 QUERY = "Describe this picture in one short sentence."

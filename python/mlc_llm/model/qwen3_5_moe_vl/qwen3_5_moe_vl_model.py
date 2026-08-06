@@ -193,10 +193,17 @@ class Qwen35MoEVLForCausalLM(nn.Module):
 
         For decode and verify each token sits at exactly one linear position, so the
         T/H/W rows collapse to that value plus the image-induced delta.
+
+        ``get_query_positions`` takes the **summed** query length over the batch, not
+        the per-sequence length — see its docstring, and `deepseek_v2`'s
+        ``shape[0] * shape[1]``. Passing ``seq_len`` alone asks for a `(1,)` tensor
+        while ``mrope_deltas`` is `(batch, 1)`, which throws inside the compiled
+        function as soon as two sequences decode together, killing the engine's
+        background `step()` thread and hanging every request. Batch 1 is the
+        degenerate case where the two agree.
         """
-        base = paged_kv_cache.get_query_positions(seq_len)
-        base = op.reshape(base, (1, seq_len))
-        base = op.broadcast_to(base, (batch, seq_len))
+        base = paged_kv_cache.get_query_positions(batch * seq_len)
+        base = op.reshape(base, (batch, seq_len))
         base = base + mrope_deltas
         base = op.unsqueeze(base, dim=0)
         return op.broadcast_to(base, (3, batch, seq_len))

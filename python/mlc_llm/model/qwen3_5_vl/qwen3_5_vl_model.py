@@ -17,9 +17,15 @@ Spec extension vs ``Qwen35LMHeadModel``:
 
 Scope cuts for v1 (parity-gate first):
   * No MTP draft head (``mtp_num_hidden_layers`` forced to 0).
-  * No ``forward_with_history`` / prefix-cache spec entries.
-  * No ``*_to_last_hidden_states`` spec entries.
-These can be reintroduced once Stage 5b passes the parity gate.
+  * No ``*_to_last_hidden_states`` spec entries beyond the one below.
+
+``batch_prefill_with_history`` and ``batch_prefill_to_last_hidden_states_with_history``
+were part of that cut and have been restored: ``Model::IsCachePrefillSupported()``
+requires **both**, and without them the radix prefix cache is entirely inert for this
+model — no history slots are written, ``GetRNNStateAvailableHistory`` returns 0, and
+the engine's rollback callback vetoes every reuse, for plain text prompts too. Measured
+with ``scripts/vl_prefix_cache_probe.py``: a repeated text prompt reused 0 tokens before,
+and 30 of 31 after.
 """
 
 import dataclasses
@@ -247,10 +253,22 @@ class Qwen35VLLMHeadModel(nn.Module):
 
         For decode/verify each token sits at exactly one linear position; the
         T/H/W rows collapse to that single value plus the image-induced delta.
+
+        ``get_query_positions`` takes the **summed** query length over the batch, not
+        the per-sequence length — see its docstring, and `deepseek_v2`'s
+        ``shape[0] * shape[1]``. Passing ``seq_len`` alone asks for a `(1,)` tensor
+        while ``mrope_deltas`` is `(batch, 1)`, which throws inside the compiled
+        function the moment two sequences decode together:
+
+            Invalid lv424.shape[0] ... expected 1
+
+        The engine runs `step()` on a background thread, so that exception killed the
+        loop silently: every request hung forever while uvicorn kept answering
+        `/v1/models`. Batch 1 is the degenerate case where the two agree, which is why
+        every earlier gate — all of them single-sequence — passed.
         """
-        base = paged_kv_cache.get_query_positions(seq_len)
-        base = op.reshape(base, (1, seq_len))
-        base = op.broadcast_to(base, (batch, seq_len))
+        base = paged_kv_cache.get_query_positions(batch * seq_len)
+        base = op.reshape(base, (batch, seq_len))
         base = base + mrope_deltas
         base = op.unsqueeze(base, dim=0)
         return op.broadcast_to(base, (3, batch, seq_len))
@@ -264,11 +282,11 @@ class Qwen35VLLMHeadModel(nn.Module):
         paged_kv_cache: PagedKVCache,
         state: RNNState,
         logit_positions: Optional[Tensor] = None,
+        with_history: bool = False,
     ):
         op_ext.configure()
-        hidden_states, state = self.model.forward(
-            input_embed, paged_kv_cache, state, position_ids
-        )
+        forward = self.model.forward_with_history if with_history else self.model.forward
+        hidden_states, state = forward(input_embed, paged_kv_cache, state, position_ids)
         if logit_positions is not None:
             hidden_states = op.take(hidden_states, logit_positions, axis=1)
         logits = self._lm_head(hidden_states)
@@ -319,6 +337,50 @@ class Qwen35VLLMHeadModel(nn.Module):
         return self._forward(
             input_embeds, position_ids, paged_kv_cache, rnn_state, logit_positions
         )
+
+    def batch_prefill_with_history(
+        self,
+        input_embeds: Tensor,
+        position_ids: Tensor,
+        logit_positions: Tensor,
+        paged_kv_cache: PagedKVCache,
+        rnn_state: RNNState,
+    ):
+        """Prefix-cacheable prefill: per-position GDN state -> RNNState history slots.
+
+        `Model::IsCachePrefillSupported()` requires this *and*
+        `batch_prefill_to_last_hidden_states_with_history` to be present. Without both,
+        `cache_prefill` is false, no history slots are written,
+        `GetRNNStateAvailableHistory` returns 0, and `engine.cc`'s rollback callback
+        vetoes every prefix-cache reuse — so the radix cache is inert for this model,
+        text prompts included. That is what this build did before these entries existed.
+        """
+        if self.tensor_parallel_shards > 1:
+            logit_positions = op.ccl_broadcast_from_worker0(logit_positions)
+        return self._forward(
+            input_embeds,
+            position_ids,
+            paged_kv_cache,
+            rnn_state,
+            logit_positions,
+            with_history=True,
+        )
+
+    def batch_prefill_to_last_hidden_states_with_history(
+        self,
+        input_embeds: Tensor,
+        position_ids: Tensor,
+        paged_kv_cache: PagedKVCache,
+        rnn_state: RNNState,
+    ):
+        """Hidden states rather than logits, with history. Not called on the hybrid
+        serving path — the EAGLE/disaggregation actions use it — but its presence is
+        half of `IsCachePrefillSupported()`, so prefix caching depends on it existing."""
+        op_ext.configure()
+        hidden_states, rnn_state = self.model.forward_with_history(
+            input_embeds, paged_kv_cache, rnn_state, position_ids
+        )
+        return hidden_states, paged_kv_cache, rnn_state
 
     def batch_decode(
         self,
@@ -438,6 +500,23 @@ class Qwen35VLLMHeadModel(nn.Module):
                 "input_embeds": nn.spec.Tensor([1, "seq_len", self.hidden_size], self.dtype),
                 "position_ids": nn.spec.Tensor([3, 1, "seq_len"], "int32"),
                 "logit_positions": nn.spec.Tensor(["batch_size"], "int32"),
+                "paged_kv_cache": nn.spec.Object(object_type=PagedKVCache),
+                "rnn_state": nn.spec.Object(object_type=RNNState),
+                "$": {"param_mode": "packed", "effect_mode": "none"},
+            },
+            # Both with-history entries are required together: IsCachePrefillSupported()
+            # checks for the pair, and the prefix cache is inert without it.
+            "batch_prefill_with_history": {
+                "input_embeds": nn.spec.Tensor([1, "seq_len", self.hidden_size], self.dtype),
+                "position_ids": nn.spec.Tensor([3, 1, "seq_len"], "int32"),
+                "logit_positions": nn.spec.Tensor(["batch_size"], "int32"),
+                "paged_kv_cache": nn.spec.Object(object_type=PagedKVCache),
+                "rnn_state": nn.spec.Object(object_type=RNNState),
+                "$": {"param_mode": "packed", "effect_mode": "none"},
+            },
+            "batch_prefill_to_last_hidden_states_with_history": {
+                "input_embeds": nn.spec.Tensor([1, "seq_len", self.hidden_size], self.dtype),
+                "position_ids": nn.spec.Tensor([3, 1, "seq_len"], "int32"),
                 "paged_kv_cache": nn.spec.Object(object_type=PagedKVCache),
                 "rnn_state": nn.spec.Object(object_type=RNNState),
                 "$": {"param_mode": "packed", "effect_mode": "none"},

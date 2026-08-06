@@ -1,6 +1,6 @@
 # Vision for Qwen3.6-35B-A3B in MLC-LLM — status and handoff
 
-**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`HEAD` (14)
+**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`HEAD` (15)
 **Companion docs:** [workplan-cuda-13.md](workplan-cuda-13.md) §24–§24.9 (measurements and traps),
 [.claude/plans/phase10-vision-input.md](.claude/plans/phase10-vision-input.md) (original design, R-numbers)
 
@@ -19,11 +19,16 @@ OpenAI-shaped request now works**: `qwen3_5_vl` renders a message with an `image
 byte-exactly against HF's own chat template, and the 0.8B answers it through `MLCEngine`. **The
 serving path is now proven exact, not merely coherent** — the engine's own mRoPE array equals
 HF's element for element, and free-running decode through the engine reproduces the reference
-trajectory 184/184 with no divergence at all. Before *concurrent* clients can be served,
-prefix-cache safety across differing mRoPE deltas (**B4**) still has to hold.
+trajectory 184/184 with no divergence at all. B4's feared prefix-cache hazard turns out not to
+exist — images never enter the radix tree at all. Gate 7 then put a real HTTP server in front of
+it and found the one thing every single-sequence gate had missed: **concurrent requests wedged
+the engine**, because `_build_decode_position_ids` asked the KV cache for one sequence's
+positions and got handed a batch. Fixed, and the rebuilt 0.8B now serves 4 concurrent requests
+while still scoring exactly what it did before.
 
-**Bottom line: the model is correct, measurable, and servable to an ordinary client, and its
-serving path is proven exact for one sequence at a time. Concurrency is the open question.**
+**Bottom line: the model is correct, measurable, and servable to an ordinary client over HTTP,
+single or concurrent. Two things remain: the 35B's lib needs the concurrency rebuild, and no
+numerical gate has yet been run at batch > 1.**
 
 ---
 
@@ -46,7 +51,9 @@ serving path is proven exact for one sequence at a time. Concurrency is the open
 | VL chat template | ✅ **B5 done** — `qwen3_5_vl` / `qwen3_5_vl_nothink`, **byte-exact vs HF's `chat_template.jinja`** |
 | Image pixel budget in the config | ✅ **B5** — `min_pixels` / `max_pixels` from `preprocessor_config.json`; a 4K image was losing 8.7× of its grid (§6.14) |
 | Prefix-cache safety across differing mRoPE deltas | ✅ **B4 — the premise does not hold**: multimodal requests never enter the radix tree (§5.2). Safe by construction; the construction is now named |
-| Prefix caching *for* VL requests | ❌ by design — a VL turn reuses nothing and re-prefills the image (2.1 s on the 35B). `qwen3_5_vl` (0.8B) has no cache-prefill entry points at all |
+| Prefix caching *for* VL requests | ❌ by design — a VL turn reuses nothing and re-prefills the image (2.1 s on the 35B). Text prompts on a VL build **do** cache now (§5.7) |
+| **Concurrent serving** | ✅ **fixed on the 0.8B** — `_build_decode_position_ids` wedged the engine at batch > 1 (§5.7). ⚠ the 35B's `lib_vl.so` still carries the bug: **source fixed, not recompiled** |
+| `mlc_llm serve` over HTTP | ✅ one image, two images in one message, and concurrent different images (§5.4 gate 7) |
 | Video | ❌ not started |
 
 ### Reproduce the build
@@ -61,7 +68,7 @@ python -m mlc_llm gen_config "$SNAP" --quantization q4f16_1 --model-type qwen3_5
 MLC_MOE_GEMM_V2=1 python -m mlc_llm compile \
   dist/qwen3_6-35B-A3B-vl-q4f16_1/mlc-chat-config.json \
   --device cuda --opt "flashinfer=1;cublas_gemm=1;cudagraph=1" \
-  -o dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so     # ~18 min
+  -o dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so     # ~18 min — REQUIRED, see §5.7
 ```
 
 ⚠ Both `dist/` and `reference_outputs*.pt` are **gitignored**. A fresh clone has neither the
@@ -77,7 +84,13 @@ python scripts/vit_tower_parity.py --config 0.8B
 # end-to-end, teacher-forced + margin-scored          (THE gate for the 35B)
 python scripts/vl_teacher_forced_gate.py                       # 35B, defaults
 python scripts/vl_teacher_forced_gate.py --model-dir dist/qwen3_5-0.8B-vl-q0f16 \
-  --lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl3.so --cache reference_outputs_vl5.pt
+  --lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so --cache reference_outputs_vl5.pt
+
+# a running server: images over HTTP, multi-image, concurrency   (gate 7, §5.4)
+python -m mlc_llm serve dist/qwen3_5-0.8B-vl-q0f16 \
+  --model-lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so --mode local --port 8003 &
+python scripts/serve_concurrency_probe.py --url http://127.0.0.1:8003   # the isolating control
+python scripts/vl_serve_http_gate.py      --url http://127.0.0.1:8003 --max-side 0
 
 # what the radix cache does with an image                      (B4, §5.2 — needs the 35B)
 python scripts/vl_prefix_cache_probe.py \
@@ -186,8 +199,8 @@ ranking is not.
 
 | # | | why here |
 |---|---|---|
-| 1 | **§5.4 gate 7 — `mlc_llm serve` the 35B** ⬅ **START HERE** | unblocked by B5, and B4 turned out not to be a blocker; the remaining unknown is concurrent *multi-request* behaviour, which only the server exercises |
-| 2 | **§5.2 restore `qwen3_5_vl`'s prefix-cache spec entries** | the 0.8B VL has none, so it caches nothing *and* cannot stand in for the 35B on any cache question. Gated on Stage 5b, which passed. Needs a recompile |
+| 1 | **Recompile the 35B VL** ⬅ **START HERE** | its `lib_vl.so` still carries the concurrency wedge (§5.7). The source fix is in and verified on the 0.8B; the 35B just needs the 18-minute rebuild and a re-run of gate 7 |
+| 2 | **A numerical gate at batch > 1** | every correctness result here is single-sequence. §5.4's one batch-dependent answer is probably fp16 reduction order, but nothing has measured it |
 | 3 | §5.5 video, §5.6 perf | additive, off the correctness path |
 
 ### 5.1 B3: mRoPE through the engine — ✅ **DONE**
@@ -367,7 +380,34 @@ same lib on the same query correctly answers that it cannot see a picture, which
    nothing downstream is comparable. When it matches to the very end it is teacher-forced and
    free-running at once, and is therefore the strongest reading available. Do not carry §6.4
    over to the 35B and dismiss a 184/184; carry it over to dismiss a 103/250.
-7. **`mlc_llm serve` the 35B VL**, POST an OpenAI request with an `image_url` part, confirm a
+7. **`mlc_llm serve` over HTTP.** ✅ **DONE, and it found a hard bug — see §5.7.**
+   `scripts/vl_serve_http_gate.py` drives a running server; `scripts/serve_concurrency_probe.py`
+   is the one-question control that isolates concurrency from everything else.
+
+   | | 35B VL (`lib_vl.so`) | 0.8B VL (`lib_vl4.so`, rebuilt) |
+   |---|---|---|
+   | one image | ✅ *"a Pallas's cat… snowy enclosure with birch trees"* | ✅ |
+   | three different images, sequentially | ✅ distinct answers | ✅ distinct answers |
+   | **two images in one message** | ✅ describes both, separately | ✅ |
+   | text-only on the same lib | ✅ | ✅ |
+   | **concurrent requests** | ❌ **wedges** — bug still in that lib | ✅ 4/4, engine healthy afterwards |
+   | concurrent, different images | — | ✅ no cross-talk (2 of 3 byte-identical to sequential, see below) |
+
+   ⚠ **The 35B's compiled lib still has the concurrency bug.** The source fix is in, but the
+   35B was not recompiled (18 min plus a memory window this box did not have alongside the
+   rest). Until it is, serve the 35B at `max_num_sequence=1`.
+
+   ⚠ **Open, and the reason this is not a clean PASS:** on the 0.8B, one of the three images
+   returns a *different* greedy continuation when it runs in a batch of 3 than when it runs
+   alone. It is not cross-talk — the other two are byte-identical to their sequential answers,
+   and the three concurrent copies of the odd one agree with *each other* — so it is
+   deterministic in the batch size, which is the signature of fp16 reduction order changing with
+   the batched kernel, the same class as gate 6's 0.19-nat near-ties. **That is a hypothesis,
+   not a result.** The instrument that would settle it is gate 6's teacher-forced comparison run
+   at batch > 1; today every numerical gate here is single-sequence.
+
+   The historical wording of this item follows, for the multi-image and cross-talk rationale:
+   POST an OpenAI request with an `image_url` part, confirm a
    coherent description; then multi-image; then concurrent requests with *different* images —
    which B4 (§5.2) says is safe because images bypass the radix tree entirely — the server is
    where that stops being an inference about one process and becomes a measurement. B5 unblocks
@@ -377,6 +417,59 @@ same lib on the same query correctly answers that it cannot see a picture, which
    its `image_url` branch is llava-shaped, deriving `embed_size` from a fixed `image_size`, and it
    ignores `image_prefix`/`image_suffix`. It cannot serve a dynamic-resolution model at all, and
    was left alone.)
+
+### 5.7 The concurrency wedge — found by gate 7, fixed, and what it cost
+
+**Symptom.** Two concurrent requests to a VL build never return. uvicorn keeps answering
+`/v1/models`, so it looks like a slow model rather than a dead one; the process then ignores
+SIGTERM and needs `kill -9`.
+
+**Isolation.** Concurrent *text* requests wedge a VL build too, so it is not about images. The
+text-only 0.8B (`dist/qwen3_5-0.8B-q0f16/lib.so`) answers 3 concurrent requests in 0.3 s and
+stays healthy — so it is not the branch, the engine, or the hybrid path. It is the VL builds.
+
+**Cause.** In `_build_decode_position_ids`:
+
+```python
+base = paged_kv_cache.get_query_positions(seq_len)   # per-sequence length
+```
+
+`get_query_positions` takes the **summed** query length over the batch — its own docstring says
+so, and `deepseek_v2` passes `shape[0] * shape[1]`. At batch 1 the two agree, which is why every
+gate up to here passed: all of them were single-sequence. At batch > 1 the compiled function gets
+a `(1,)` tensor where `mrope_deltas` is `(batch, 1)` and throws:
+
+```
+ValueError: Invalid lv424.shape[0] ... expected 1
+```
+
+**Why it hung instead of erroring.** The engine runs `step()` on a background thread. The
+exception killed that thread; nothing surfaced it, and every request queued behind a loop that
+would never run again. The traceback is in the server log — which is where to look first next
+time a request never returns.
+
+**Fix.** `get_query_positions(batch * seq_len)` and `reshape` to `(batch, seq_len)` instead of
+broadcasting one sequence's positions across the batch — the broadcast was also semantically
+wrong, not just mis-shaped. Applied to `qwen3_5_vl` and `qwen3_5_moe_vl`.
+
+⚠ **`qwen2_5_vl_model.py:416` has the identical pattern** and is presumably the same latent bug.
+Left alone deliberately: there is no built artifact here to test it against, and an unverifiable
+one-line change to another model is worse than a flagged one.
+
+**Verification** — `lib_vl4.so`, rebuilt from the fix, re-run against every existing gate:
+
+| | `lib_vl3.so` (before) | `lib_vl4.so` (after) |
+|---|---|---|
+| gate A, positions vs HF | exact | **exact** |
+| gate B, teacher-forced | 182/184, 0 wide-margin | **182/184, same two near-ties** |
+| gate C, free-running | 184/184 | **184/184** |
+| 4 concurrent requests | wedge | **4/4, healthy afterwards** |
+| repeated text prompt reuse | 0 tokens | **30 of 31** |
+| repeated image request reuse | 0 tokens | **0 tokens** (B4 intact) |
+
+The same rebuild restored the prefix-cache spec entries (§5.2), which is why text now caches.
+Both changes are in one lib, so the parity numbers above also confirm neither disturbed
+correctness.
 
 ### 5.5 C: video
 
@@ -485,7 +578,7 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
 `python/mlc_llm/model/qwen3_5_moe_vl/{__init__,qwen3_5_moe_vl_model,qwen3_5_moe_vl_loader}.py` ·
 `python/mlc_llm/conversation_template/qwen3_5_vl.py` ·
 `scripts/{vit_tower_bench,vit_tower_parity,vl_teacher_forced_gate,vl_serve_smoke,
-vl_engine_parity_gate,vl_prefix_cache_probe}.py` ·
+vl_engine_parity_gate,vl_prefix_cache_probe,vl_serve_http_gate,serve_concurrency_probe}.py` ·
 `tests/multimodal/{test_mrope_position_ids_vs_hf,test_mrope_payload_marker_check,
 test_vl_chat_template_vs_hf}.py` ·
 `tests/python/conversation_template/test_qwen3_5_vl_template.py`
@@ -534,4 +627,5 @@ tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` const
 | `878b5eb6` | docs — gameplan brought up to date; serving smoke test landed |
 | `83c9a75c` | B5 — VL chat template, byte-exact vs HF; pixel budget surfaced; **an ordinary client request serves** |
 | `584d4351` | gate 6 — **the engine's serving path is exact**: positions element-for-element, free-running 184/184 |
-| *HEAD* | B4 — images never enter the radix tree, so the delta-keying bug cannot occur; gate 6's caching claim corrected |
+| `eb8afb17` | B4 — images never enter the radix tree, so the delta-keying bug cannot occur; gate 6's caching claim corrected |
+| *HEAD* | gate 7 — HTTP serving works; **found and fixed a concurrency wedge**; 0.8B VL rebuilt as `lib_vl4.so` |

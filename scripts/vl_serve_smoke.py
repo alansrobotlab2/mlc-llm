@@ -44,7 +44,7 @@ from mlc_llm.serve import data, engine_utils
 from mlc_llm.tokenizers import Tokenizer
 
 DEFAULT_MODEL_DIR = "dist/qwen3_5-0.8B-vl-q0f16"
-DEFAULT_LIB = "dist/qwen3_5-0.8B-vl-q0f16/lib_vl3.so"
+DEFAULT_LIB = "dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so"
 DEFAULT_IMAGE = "tests/multimodal/cat.jpeg"
 DEFAULT_QUERY = "What animal is in this picture? Answer in one short sentence."
 
