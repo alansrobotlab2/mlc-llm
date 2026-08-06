@@ -1,6 +1,6 @@
 # Vision for Qwen3.6-35B-A3B in MLC-LLM — status and handoff
 
-**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`HEAD` (12)
+**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`HEAD` (13)
 **Companion docs:** [workplan-cuda-13.md](workplan-cuda-13.md) §24–§24.9 (measurements and traps),
 [.claude/plans/phase10-vision-input.md](.claude/plans/phase10-vision-input.md) (original design, R-numbers)
 
@@ -16,13 +16,14 @@ within 1.97× of the measured fp16 precision floor, and end to end the model's i
 correlation 0.99995 on the identical code path. All three serving blockers are fixed
 (`ImageData`, `Model::ImageEmbed`, and mRoPE through prefill and decode), and **an ordinary
 OpenAI-shaped request now works**: `qwen3_5_vl` renders a message with an `image_url` part
-byte-exactly against HF's own chat template, and the 0.8B answers it through `MLCEngine`. That
-last result is **coherence, not parity** — the engine has not yet been held against the
-teacher-forced reference, which is what gate 6 still asks for. Before *concurrent* clients can be
-served, prefix-cache safety across differing mRoPE deltas (**B4**) still has to hold.
+byte-exactly against HF's own chat template, and the 0.8B answers it through `MLCEngine`. **The
+serving path is now proven exact, not merely coherent** — the engine's own mRoPE array equals
+HF's element for element, and free-running decode through the engine reproduces the reference
+trajectory 184/184 with no divergence at all. Before *concurrent* clients can be served,
+prefix-cache safety across differing mRoPE deltas (**B4**) still has to hold.
 
-**Bottom line: the model is correct, measurable, and servable to an ordinary client — but its
-serving path is proven coherent rather than exact.**
+**Bottom line: the model is correct, measurable, and servable to an ordinary client, and its
+serving path is proven exact for one sequence at a time. Concurrency is the open question.**
 
 ---
 
@@ -41,7 +42,7 @@ serving path is proven coherent rather than exact.**
 | `Model::ImageEmbed` | ✅ branches; llava/phi3v leg untouched |
 | mRoPE through prefill and decode | ✅ **B3 done** — computed at admission, sliced per chunk, forwarded into the model |
 | Text-only 35B unaffected | ✅ exported IR **byte-identical** across 69,250 lines pre/post change |
-| **Serving through the engine** | ✅ **the 0.8B VL answers an image end to end** — coherence only, parity through the engine is still gate 6 (§5.4) |
+| **Serving through the engine** | ✅ **exact** — the engine's own mRoPE positions match HF element for element, and free-running decode reproduces the reference **184/184** (§5.4) |
 | VL chat template | ✅ **B5 done** — `qwen3_5_vl` / `qwen3_5_vl_nothink`, **byte-exact vs HF's `chat_template.jinja`** |
 | Image pixel budget in the config | ✅ **B5** — `min_pixels` / `max_pixels` from `preprocessor_config.json`; a 4K image was losing 8.7× of its grid (§6.14) |
 | Prefix-cache safety across differing mRoPE deltas | ❌ **B4** |
@@ -76,6 +77,11 @@ python scripts/vit_tower_parity.py --config 0.8B
 python scripts/vl_teacher_forced_gate.py                       # 35B, defaults
 python scripts/vl_teacher_forced_gate.py --model-dir dist/qwen3_5-0.8B-vl-q0f16 \
   --lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl3.so --cache reference_outputs_vl5.pt
+
+# the ENGINE's own positions + teacher-forced agreement       (THE gate for serving, §5.4)
+python scripts/vl_engine_parity_gate.py --positions-only      # gate A alone, no GPU, instant
+python scripts/vl_engine_parity_gate.py --free-running        # ~3 min on the 0.8B
+python scripts/vl_engine_parity_gate.py --prefix-cache disable   # must agree with radix
 
 # serving end to end through the engine, as an ordinary chat completion  (B3 + B5)
 python scripts/vl_serve_smoke.py --prompt-only   # the template check alone — no GPU, ~5 s
@@ -175,10 +181,9 @@ ranking is not.
 
 | # | | why here |
 |---|---|---|
-| 1 | **§5.4 gate 6, numerical half** ⬅ **START HERE** | serving is coherent but not yet proven bit-comparable; do this before building anything on top of it |
-| 2 | **§5.2 B4 — prefix-cache delta-keying** | correctness gate, and invisible under `prefix_cache_mode=disable` |
-| 3 | **§5.4 gate 7 — `mlc_llm serve` the 35B** | now unblocked by B5; needs 2 to be meaningful for concurrent clients |
-| 4 | §5.5 video, §5.6 perf | additive, off the correctness path |
+| 1 | **§5.2 B4 — prefix-cache delta-keying** ⬅ **START HERE** | the last correctness gate, and invisible under `prefix_cache_mode=disable`; single-sequence serving is now proven exact, concurrency is not |
+| 2 | **§5.4 gate 7 — `mlc_llm serve` the 35B** | unblocked by B5; needs 1 to be meaningful for concurrent clients |
+| 3 | §5.5 video, §5.6 perf | additive, off the correctness path |
 
 ### 5.1 B3: mRoPE through the engine — ✅ **DONE**
 
@@ -235,6 +240,12 @@ should have happened at all*. `vl_serve_smoke.py --repeat 2` passes, but both ru
 image and therefore the same delta — it proves the arithmetic, not the keying. The failing case
 to construct is two requests with **different** images and a shared literal token prefix.
 
+Gate 6 narrows this further: `vl_engine_parity_gate.py` issues 184 requests that each extend the
+previous by one token, and radix and `disable` return **identical** results — same 182/184, same
+two positions, same token ids. So same-image reuse is exact, through 184 hits, including the
+RNN-state reconstruction that `max_history_size = 64` performs on the hybrid path. Every
+remaining doubt is about reuse across *differing* deltas, which is the case still to build.
+
 ### 5.3 B5: chat template and config surface — ✅ **DONE**
 
 An ordinary OpenAI-shaped request with an `image_url` part now serves. `qwen3_5_vl` and
@@ -274,14 +285,35 @@ same lib on the same query correctly answers that it cannot see a picture, which
 
 ### 5.4 Gates 6 and 7 — the proof that serving works
 
-6. **0.8B VL through the engine.** ✅ *Serving works, coherently.* `scripts/vl_serve_smoke.py`
-   answers `tests/multimodal/cat.jpeg` correctly ("A cat is in this picture."), `--repeat 2`
-   agrees across a prefix-cache hit, and `--text-only` on the same lib still serves plain text.
-   ❌ **Still to do: the numerical half.** Re-run the **184/184 teacher-forced** comparison
-   through the engine rather than the raw VM. `vl_teacher_forced_gate.py` drives the VM
-   directly, so nothing yet proves the *engine* path is bit-comparable rather than merely
-   producing a sensible sentence — the positions could be off by a constant and the answer
-   would still read fine. This is the real gate 6.
+6. **0.8B VL through the engine.** ✅ **DONE, and the serving path is exact — not merely
+   coherent.** `scripts/vl_engine_parity_gate.py` closes the numerical half that
+   `vl_teacher_forced_gate.py` could not: that script drives the VM directly and hands the model
+   **HF's cached** `rope_position_ids`, so it proves the model, never the engine.
+
+   | | result |
+   |---|---|
+   | **A. positions** — `compute_mrope_payload` on the engine-shaped prompt vs HF's cached reference | **exact on all 5 prompts**: every element of the 3×N array, and `delta = −600` |
+   | **B. teacher-forced** — one request per position, prompt extended by the reference's token | **182/184**, 2 near-ties (0.188 / 0.125 nats), **0 wide-margin** at τ=2.0 |
+   | B under `--prefix-cache disable` | **identical** — same 182/184, same two positions, same tokens |
+   | **C. free-running** — the decode path, reference trajectory as target | **184/184, every prompt matched to the end** |
+
+   **Gate A is the one that could not be faked.** A constant offset in the positions would still
+   have produced a sensible sentence; instead the engine's own computed array equals HF's element
+   for element, which is the specific thing `vl_serve_smoke.py` cannot see.
+
+   **The two gate-B flips are the gate's own instrument, not the engine.** Teacher forcing by
+   *extending the prompt* routes every scored position through `batch_prefill`; the engine, when
+   it actually serves, `batch_decode`s. Those are different kernels with different fp16 reduction
+   orders, and both flips sit within 0.19 nats of indifferent — where the reference preferred its
+   token by ~1.2×. Gate C settles it: free-running, which decodes, reproduces the reference at
+   **both** of those positions and at every other one. Identical results under both prefix-cache
+   modes independently rule out the radix cache and the RNN-state reconstruction.
+
+   ⚠ **Gate C is a strong result here for the reason §6.4 is normally right.** Free-running is
+   the wrong instrument when an implementation *does* diverge, because after the first flip
+   nothing downstream is comparable. When it matches to the very end it is teacher-forced and
+   free-running at once, and is therefore the strongest reading available. Do not carry §6.4
+   over to the 35B and dismiss a 184/184; carry it over to dismiss a 103/250.
 7. **`mlc_llm serve` the 35B VL**, POST an OpenAI request with an `image_url` part, confirm a
    coherent description; then multi-image; then concurrent requests with *different* images —
    which is where B4's delta-keyed radix either holds or does not. B5 unblocks this: the REST
@@ -325,7 +357,10 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
 3. **`rel_max` is not a stable statistic.** One order statistic out of 645k; it moved 1.29 → 0.93
    purely by running the reference on CUDA instead of CPU. Gate on mean and p99.9.
 4. **Free-running decode is the wrong instrument for a chain-of-thought model.** 103/250 vs
-   237/250 on the same, exact implementation.
+   237/250 on the same, exact implementation. ⚠ **But only when it diverges.** A free-running
+   run that matches the reference *to the end* is teacher-forced and free-running at once, and is
+   the strongest reading available — that is exactly what gate 6's 184/184 is (§5.4). Use this
+   trap to dismiss a partial score, never a complete one.
 5. **`ninja -C build mlc_llm` is not enough.** `libmlc_llm_module.so` is what gets loaded; a new
    FFI symbol will not appear until the default target is built. Run bare `ninja -C build`.
 6. **`ls` is aliased here and emits a leading space** — `$(ls -d …/snapshots/*/)` yields an
@@ -364,7 +399,16 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
     Appending messages to it leaks into every later caller. The engine already
     `model_copy(deep=True)`s per request; test code and scripts must do the same, and the existing
     `tests/python/conversation_template/` suite has 11 pre-existing failures that look like this.
-16. **The B3 scaffolding's assistant prefix was one newline short of HF's.** Its hand-written
+16. **Teacher forcing by extending the prompt is not the same kernel as decoding.** Re-issuing a
+    request with one more reference token routes every scored position through `batch_prefill`;
+    serving `batch_decode`s. The fp16 reduction orders differ, so a position where the reference
+    is within ~0.2 nats of indifferent can land either way — that is the whole of gate 6's
+    182/184 vs 184/184 gap, and `--free-running` is what tells the two apart. Score a *decode*
+    path with a decode-shaped instrument before concluding anything from a 2-token deficit.
+17. **`mode="server"` OOMs at `cudaMalloc` on this box.** It sizes the KV cache off total memory
+    (4013859 tokens on the 0.8B) and unified memory lets it ask for more than it can get. A gate
+    that issues one request at a time gains nothing from batch capacity — use `interactive`.
+18. **The B3 scaffolding's assistant prefix was one newline short of HF's.** Its hand-written
     `<think>\n\n</think>\n` omits the trailing separator that HF's jinja emits, so the shipped
     template is *more* faithful than the string it replaced — and the 0.8B's greedy answer changes
     ("A cat" → "A snowshoe hare") on that one token. Compare prompts against
@@ -377,7 +421,8 @@ non-standard `video_url` content part. Budget: a 2520-patch image already costs 
 **New:**
 `python/mlc_llm/model/qwen3_5_moe_vl/{__init__,qwen3_5_moe_vl_model,qwen3_5_moe_vl_loader}.py` ·
 `python/mlc_llm/conversation_template/qwen3_5_vl.py` ·
-`scripts/{vit_tower_bench,vit_tower_parity,vl_teacher_forced_gate,vl_serve_smoke}.py` ·
+`scripts/{vit_tower_bench,vit_tower_parity,vl_teacher_forced_gate,vl_serve_smoke,
+vl_engine_parity_gate}.py` ·
 `tests/multimodal/{test_mrope_position_ids_vs_hf,test_mrope_payload_marker_check,
 test_vl_chat_template_vs_hf}.py` ·
 `tests/python/conversation_template/test_qwen3_5_vl_template.py`
@@ -424,4 +469,5 @@ tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` const
 | `4271cf28` | B3 part 2 — payload computed at admission, crosses the `create_request` FFI |
 | `6b52b73f` | B3 parts 3+4 — sliced per chunk, forwarded into the model; **the 0.8B VL serves an image** |
 | `878b5eb6` | docs — gameplan brought up to date; serving smoke test landed |
-| *HEAD* | B5 — VL chat template, byte-exact vs HF; pixel budget surfaced; **an ordinary client request serves** |
+| `83c9a75c` | B5 — VL chat template, byte-exact vs HF; pixel budget surfaced; **an ordinary client request serves** |
+| *HEAD* | gate 6 — **the engine's serving path is exact**: positions element-for-element, free-running 184/184 |
