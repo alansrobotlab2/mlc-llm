@@ -74,10 +74,12 @@ section's previous wording pointed the wrong way. Qwen3.5 splits a clip into one
 `[T, h, w]` + `second_per_grid_ts` convention, which is what `mrope.py`'s temporal branch
 implements and which is dead code for this family. Video also has its own volume-based resize
 rule and its own pixel budget. Both now match HF exactly, on the host, with no GPU and no video
-file. **What remains: an end-to-end gate, and a container decoder if mp4 input is wanted.** The
-`video_url` surface works today for GIF/WebP/APNG and frame lists; none of the video work needed
-an engine change, because the tower is per-patch independent (measured 0.0) and a clip is just N
-`ImageData` plus timestamp text.
+file. **Video now runs end to end** — an 8-frame clip through the tower and the LM answers *"a young
+lynx … walking through snow"*, and a static clip reproduces the image path's tensors bit-exactly.
+None of the video work needed an engine change, because the tower is per-patch independent
+(measured 0.0) and a clip is just N `ImageData` plus timestamp text. **What remains: a
+token-level parity number (needs a video reference cache), and a container decoder if mp4 input
+is wanted.**
 
 That work also turned up a live bug in the shipped **image** path: we were calling torchvision
 v1's `resize` where HF binds v2, which are different resamplers (trap 23). Image `pixel_values`
@@ -123,7 +125,8 @@ against HF went 8.09e-3 → **2.43e-4**; no generated token changed, and every g
 | Video — preprocessing | ✅ **`preprocess_video`, exact vs HF's `Qwen3VLVideoProcessor`** — 23 cases, no GPU (§5.6). Own volume-based resize rule and own pixel budget (25165824 / 4096) |
 | Video — prompt assembly | ✅ **done** — a clip is N `ImageData` plus timestamp text; the tower is per-patch independent (measured 0.0), so **no C++ / `VideoData` was needed** (§5.6) |
 | Video — `video_url` request surface | ✅ **done** for GIF/WebP/APNG and frame lists; `gen_config` stamps the video budget (§5.6). A real container raises with the install line |
-| Video — container decoder, e2e gate | ❌ not started — the decoder is a dependency decision (`pip install av`), the e2e gate needs a video reference cache |
+| Video — end to end | ✅ **a clip runs through the tower and the LM** — `vl_video_gate.py`, 4 checks incl. bit-exact static-clip equivalence (§5.6) |
+| Video — token-level parity, container decoder | ❌ parity needs a video reference cache; the decoder is a dependency decision (`pip install av`) |
 
 ### Reproduce the build
 
@@ -194,6 +197,10 @@ python tests/multimodal/test_preproc_parity.py
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_position_ids_vs_hf.py \
   tests/multimodal/test_mrope_payload_marker_check.py \
   tests/python/conversation_template/test_qwen3_5_vl_template.py -q
+
+# a VIDEO through the tower and the LM                        (§5.6; ~3 min on the 0.8B)
+python scripts/vl_video_gate.py --prompt-only   # checks 1-2 alone: no GPU, seconds
+python scripts/vl_video_gate.py --nothink       # all four
 
 # VIDEO: positions, preprocessing, and whole-prompt assembly, all vs HF
 #        (§5.6; no GPU, no weights, no video file — synthetic frames, ~27 s for all three)
@@ -286,7 +293,7 @@ ranking is not.
 
 | # | | why here |
 |---|---|---|
-| 1 | **§5.6 video — an end-to-end gate** ⬅ **START HERE** | positions, preprocessing, prompt assembly and the `video_url` surface are all **done and gated against HF** (§5.6), and none of it needed an engine change. Nothing has yet run a video **through the LM**; that needs a reference cache built with a video. A container decoder (`pip install av`) is a separate dependency decision |
+| 1 | **§5.6 video — token-level parity** ⬅ **START HERE** | video now **runs end to end** and every host-side check is exact against HF (§5.6). What is missing is a *number* on the generated tokens, the way `vl_teacher_forced_gate.py` gives one for images — needs a video reference cache, which `validate.py` does not build yet |
 | 2 | **Batched *prefill*, numerically** | gate D covers batched decode; the engine prefills one image-bearing request per step, so the batched prefill path has never been exercised at all (§5.5.1). Needs either a text-only arm or admission changed to co-locate image prefills |
 | 3 | §5.7 perf | additive, off the correctness path. Note §5.5.1's finding that concurrent VL ttft is additive — the tower does not overlap across requests |
 | — | ~~Recompile the 35B VL~~ | ✅ done — `lib_vl_batchfix.so`. It does **not** enable concurrency; the 35B is batch-1 by design (§5.5.2) |
@@ -793,14 +800,32 @@ box — no `av`, `decord`, `cv2`, `imageio`, or `ffmpeg`, and torchvision's defa
 is not installed — and no fallback is attempted on purpose: a half-decoded clip captioned
 confidently is worse than an error.
 
-**What remains for video**, in order:
+#### End to end — ✅ **a video runs through the tower and the LM**
 
-1. **A container decoder** — `pip install av` (or decord) plus wiring it into
-   `_load_video_frames`, which has the single extension point for it. A dependency decision,
-   not a design one; everything else already works without it.
-2. **An end-to-end gate.** Nothing has yet run a video through the LM. The tower half is
-   effectively covered — per-patch equivalence is exact (0.0) and the image tower is already
-   gated — but token-level parity against HF on a video needs a reference cache built with one.
+`scripts/vl_video_gate.py`, four checks, cheapest first:
+
+| | |
+|---|---|
+| 1. static-clip equivalence (CPU, exact) | a 2-frame clip of one frame twice gives **bit-identical** `pixel_values`, `pos_embeds` and rotary to `preprocess_image` on that image — `max diff 0.0`. Not a tautology: the two paths have different resize rules and different budgets and only coincide because the fixture is in the no-rescale branch of both, so the grids are compared first and the check *skips loudly* rather than passing if they diverge |
+| 2. positions on the rendered prompt (CPU) | the `video_url` message through the real template, flattened to 967 tokens over 2 blocks / 924 slots, matches HF's `get_rope_index` exactly, delta included |
+| 3. a moving clip through the engine | an 8-frame pan across the fixture — *"A young lynx (or similar wild cat) with grey and brown fur … walking through snow"*. It reads both the subject and the motion |
+| 4. static clip vs the plain image | both describe the same scene. **Read, not asserted** — the embeds are identical by check 1, but the video prompt carries timestamp text the image prompt does not, so the trajectories may legitimately part |
+
+```bash
+python scripts/vl_video_gate.py --prompt-only   # checks 1-2, no GPU, seconds
+python scripts/vl_video_gate.py --nothink       # all four, ~3 min on the 0.8B
+```
+
+**What remains for video:**
+
+1. **Token-level parity against HF on a video.** This gate proves a clip runs and is coherent,
+   and that pixels and positions are exact against HF on the host — it does **not** put a number
+   on the generated tokens the way `vl_teacher_forced_gate.py` does for images. That needs a
+   reference cache built with a video (~15 min, and `validate.py` currently builds image
+   references only).
+2. **A container decoder** — `pip install av` (or decord) wired into `_load_video_frames`, which
+   has the single extension point for it. A dependency decision, not a design one; GIF/WebP/APNG
+   and frame lists already work without it.
 
 Budget: a 2520-patch image already costs ~979 ms of tower, and frames do not batch across
 requests (§5.5.1), so an 8-frame clip is ~8 s of prefill on the 35B before any text is generated.
@@ -965,7 +990,8 @@ one copy of the patch layout serves both — **and switched to torchvision v2, t
 `python/mlc_llm/protocol/conversation_protocol.py` (`video_url` content part; `_get_url_from_item`
 takes a key and accepts a frame list) ·
 `python/mlc_llm/interface/gen_config.py` (stamps `video_min_pixels` / `video_max_pixels`) ·
-**new** `tests/multimodal/test_video_url_surface.py` (a client-shaped video request end to end).
+**new** `tests/multimodal/test_video_url_surface.py` (a client-shaped video request end to end) ·
+**new** `scripts/vl_video_gate.py` (a video through the tower and the LM).
 
 **Changed (earlier):**
 `python/mlc_llm/model/qwen3_5_moe/{qwen3_5_moe_model,qwen3_5_moe_loader}.py` (position_ids thread;
