@@ -236,11 +236,12 @@ class Qwen35VLLMHeadModel(nn.Module):
         return logits
 
     # ── mRoPE delta plumbing ────────────────────────────────────────────────
-    # The qwen2_5_vl_model.py pattern of stashing the delta on the cache as a
-    # Python attribute is unsound — at export_tvm trace time, prefill and
-    # decode receive separate PagedKVCache wrappers, so the attribute does not
-    # propagate. Pass `mrope_deltas` explicitly into every entry point that
-    # needs to compute position_ids (decode, batch_decode, batch_verify).
+    # Stashing the delta on the cache as a Python attribute in prefill and reading it
+    # back in decode is unsound, and silently so: at export_tvm trace time prefill and
+    # decode receive separate PagedKVCache wrappers, so the attribute never propagates
+    # and the read falls through to its zero default. The traced IR shows it as a
+    # constant folded in where the delta belongs. Pass `mrope_deltas` explicitly into
+    # every entry point that computes position_ids (decode, batch_decode, batch_verify).
 
     def _build_decode_position_ids(
         self,

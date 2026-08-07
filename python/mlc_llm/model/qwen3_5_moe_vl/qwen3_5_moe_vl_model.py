@@ -178,9 +178,10 @@ class Qwen35MoEVLForCausalLM(nn.Module):
 
     # ── mRoPE delta plumbing ────────────────────────────────────────────────
     # `mrope_deltas` is passed explicitly into every entry point that needs to derive
-    # position_ids. Stashing it on the cache as a Python attribute (the qwen2_5_vl
-    # pattern) is unsound: at export_tvm trace time prefill and decode receive separate
-    # PagedKVCache wrappers, so the attribute does not propagate.
+    # position_ids. Stashing it on the cache as a Python attribute instead is unsound,
+    # and silently so: at export_tvm trace time prefill and decode receive separate
+    # PagedKVCache wrappers, so the attribute never propagates and the read falls
+    # through to its zero default.
 
     def _build_decode_position_ids(
         self,

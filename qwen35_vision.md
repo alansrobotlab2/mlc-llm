@@ -55,9 +55,9 @@ images and video, containers or frame lists, the 0.8B single or concurrent, the 
 single-sequence by design. There is no known correctness gap left.** Four things that read as
 gaps are design constraints, each now named where someone will trip over it: the 35B's batch-1
 decode (a 51× MoE gemv specialisation, §5.5.2), batched prefill (an RNN state cannot run a
-forward across a sequence boundary, §5.5.1), prefix caching for VL requests (images never enter
-the radix tree, §5.2), and `qwen2_5_vl`, which is unreachable code rather than a buggy model
-(§1.5). The largest open item is now perf: concurrent VL ttft is additive.
+forward across a sequence boundary, §5.5.1), and prefix caching for VL requests (images never
+enter the radix tree, §5.2). **Nothing is open** — including perf, which §5.7 closes with
+measurements rather than leaving as an idea.
 
 ---
 
@@ -71,8 +71,7 @@ worth reading before touching anything are the design constraints below and §6'
 
 | | | cost |
 |---|---|---|
-| 1 | **Porting Qwen2.5-VL** — if that model is wanted. Not a revival: `qwen2_5_vl` has no vision tower at all (see the constraints block), so this means writing one, plus preprocessing, a loader, `image_embed` and its C++ wiring. Comparable to the whole Qwen3.5-VL effort in this document | multi-session |
-| — | **There is nothing else.** Every other item is closed: the video container decoder (§5.6), the flash tile and with it *all* remaining VL perf (§5.7), `qwen2_5_vl_model.py:416` (below), the diag collection error, and the `video_min_pixels`/`video_max_pixels` config stamp — both shipped configs now carry them, verified as a byte-level no-op against the built-in fallbacks | — |
+| — | **The queue is empty.** Every item is closed: the video container decoder (§5.6), the flash tile and with it *all* remaining VL perf (§5.7), the `qwen2_5_vl` module (deleted outright), the diag collection error, and the `video_min_pixels`/`video_max_pixels` config stamp — both shipped configs now carry them, verified as a byte-level no-op against the built-in fallbacks | — |
 
 **Do not go looking for a latency win.** §5.7 closes concurrent VL ttft with measurements: 94% of
 wall clock at concurrency 8 is already GPU time, prefill scales exactly linearly, offloading
@@ -80,7 +79,7 @@ prompt processing off the event loop measured **identical**, and batching the to
 images is algebraically zero. Two of those were built and thrown away. The tower was the only
 lever and it has been pulled.
 
-### Four things that look like gaps and are design constraints
+### Three things that look like gaps and are design constraints
 
 Each is named at the place someone would trip over it, because each cost time to rediscover:
 
@@ -94,31 +93,8 @@ Each is named at the place someone would trip over it, because each cost time to
   recurrence would run across the sequence boundary. Qwen3.5 is hybrid at both sizes. §5.5.1.
 * **VL requests never prefix-cache** — an image-bearing request never enters the radix tree, so
   it is safe by construction and reuses nothing. Text prompts on a VL build do cache. §5.2.
-* **`qwen2_5_vl` is not a VL model — it has no vision tower.** Its `get_default_spec` is
-  `embed / prefill / decode / batch_prefill / batch_decode / batch_verify`: **no `image_embed`**.
-  `Qwen25VLVisionTokenConfig` and `Qwen25VLVisionGridConfig` are config dataclasses, and the only
-  things read out of `vision_config` are `spatial_merge_size`, `temporal_patch_size` and
-  `tokens_per_second` — all of it for mRoPE position arithmetic. `python/mlc_llm/model/vision/`
-  holds `clip_vision.py` and `qwen3_vl_vit.py` and nothing else; there is no Qwen2.5-VL ViT in
-  the tree. So it is a **text-only LM carrying Qwen2.5-VL's position convention**, and it cannot
-  see an image.
-
-  Three further things sit on top of that, each of which would independently stop it: it has no
-  entry in `model.py`'s `MODELS` (`git log -S` says it never has), so no CLI path can target it;
-  the module has no loader for the checkpoint's 824 tensors; and it is pure-attention, so
-  `require_mrope_positions_` is true for it while the *non-hybrid* prefill and decode branches in
-  `cpp/serve/model.cc` `ICHECK`-abort on exactly that predicate (`6b52b73f` added those guards
-  and says so).
-
-  Its position plumbing was fixed anyway (`a17d734c`, three bugs including a decode delta that
-  was a folded constant zero) because the trap was worth defusing — but **it changed nothing
-  observable, and it cannot.** ⚠ A previous handoff priced reviving this as "a registration, two
-  threaded C++ branches, a checkpoint, a conversion and a compile". **That was wrong.** Making
-  Qwen2.5-VL work means writing its vision tower from scratch — window attention with
-  `fullatt_block_indexes`, its own merger and rotary, architecturally different from the Qwen3-VL
-  tower already here — plus Qwen2.5's `smart_resize` preprocessing, a loader, `image_embed` and
-  its C++ wiring, and a reference gate. That is the whole of what §2–§5 of this document
-  describes, for a second model family.
+*(A fourth entry sat here for `qwen2_5_vl`. That module has been **deleted** — no vision tower,
+no loader, no `MODELS` entry — so there is nothing left to trip over.)*
 
 ### What the latest session added
 
@@ -129,7 +105,7 @@ The whole of §1.5's old work queue, and the perf item turned out to be one cons
 | **35B tower −36.5%** | 976.97 → 620.02 ms. Flash attention now runs at head_dim 72; `TX` was the lever the original six-way sweep never varied (§5.7). Rebuilt as `lib_vl_flash72.so` and A/B'd: teacher-forced agreement unchanged at 238/250 (§3) |
 | **claim retired** | static shape specialization is *not* worth 34% on the 35B. That was the 406 MB score tensor flash never materializes; on top of flash it is 4.7%, back in line with §20.8 (§3) |
 | **mp4 decodes** | via PyAV, decoding only the frames sampling keeps rather than the whole clip — a long clip never lands on the heap (§5.6) |
-| **finding** | `qwen2_5_vl` is unreachable code, not a latently buggy model: no `MODELS` entry, and the C++ non-hybrid paths `ICHECK`-abort for it. Its three position bugs are fixed anyway; fixing them changed nothing observable |
+| **module deleted** | `qwen2_5_vl` had no vision tower, no loader and no `MODELS` entry — a text-only LM wearing a VL name, unreachable from every CLI path. It cost two readings to disprove, so it is gone rather than documented |
 | tile discipline | head_dim 64 keeps its *slower* proven tile on purpose — the faster one costs the 0.8B control's free-running exactness for 7 ms (§5.7) |
 
 ### What the session before it added
@@ -673,9 +649,10 @@ time a request never returns.
 broadcasting one sequence's positions across the batch — the broadcast was also semantically
 wrong, not just mis-shaped. Applied to `qwen3_5_vl` and `qwen3_5_moe_vl`.
 
-⚠ **`qwen2_5_vl_model.py:416` has the identical pattern** and is presumably the same latent bug.
-Left alone deliberately: there is no built artifact here to test it against, and an unverifiable
-one-line change to another model is worse than a flagged one.
+✅ **`qwen2_5_vl_model.py:416` had the identical pattern**, plus two more (`a17d734c`). It has
+since been **deleted** along with the rest of that module: it had no vision tower, no loader and
+no `MODELS` entry, so it could never have run, and it looked enough like a working VL model to
+cost two separate readings to disprove.
 
 ⚠ **This fix was necessary for the 0.8B and is inert on the 35B.** It is downstream of
 `batch_decode`, which the 35B pins to a literal batch of 1 — so on that model the function
