@@ -89,6 +89,21 @@ CACHE_FILE_VL5 = Path("reference_outputs_vl5.pt")
 # the wrong instrument, and §18.13 for the VL run that demonstrated it.
 VL_DEFAULT_TAU = 2.0
 
+# Video reference. Fewer, shorter prompts than the image cache: every prompt costs
+# `grid_t` vision blocks rather than one, so a clip is several images' worth of prefill.
+VL_VIDEO_QUERIES = [
+    "Describe what happens in this video in one short sentence.",
+    "What animal is shown in the video?",
+    "Is the camera moving or still?",
+]
+# 4 frames = 2 temporal patches, which is all a multi-block prompt needs to be one. 8 was
+# the first choice and it is **not** affordable on this box: the fixture pans at 720x686, so
+# smart_resize_video keeps it at 672x704 and 8 frames is a (4, 42, 44) grid — 7392 patches
+# and 1848 LM tokens. The HF fp16 reference is OOM-killed there, silently and with no
+# traceback (SIGKILL, cf. trap 20). Raise `--vl-video-frames` only with the memory to spare.
+VL_VIDEO_FRAMES = 4
+VL_VIDEO_FPS = 4.0
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Argument parsing
 # ──────────────────────────────────────────────────────────────────────────────
@@ -115,6 +130,7 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument("--greedy-parity-vl", action="store_true", help="Phase 10 Stage 5b: drive compiled qwen3_5_vl lib + diff vs HF cache.")
     mode.add_argument("--mrope-collapse", action="store_true", help="Phase 10 Stage 5b diagnostic: drive VL lib on text-only prompt with 3 identical position rows; should reduce to 1D RoPE and match the text-only reference cache.")
     mode.add_argument("--reference-vl5", action="store_true", help="Phase 10 Stage 5b: build 5-prompt multimodal reference cache (HF VLM, cat fixture, 5 queries).")
+    mode.add_argument("--reference-vl-video", action="store_true", help="Build the multimodal VIDEO reference cache (HF VLM, a panning clip, 3 queries). The only reference with multi-block prompts.")
     mode.add_argument("--greedy-parity-vl5", action="store_true", help="Phase 10 Stage 5b: drive VL lib on the 5-prompt set, aggregate match count across prompts.")
     mode.add_argument("--perf-vl5", action="store_true", help="Workplan item 0o: time image_embed / prefill / decode separately on the VL lib. No reference comparison; MLCEngine cannot drive this model's vision tower (see workplan item 0o trap 3).")
 
@@ -126,6 +142,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--vl-cache", default=str(CACHE_FILE_VL), help="Path to reference_outputs_vl.pt (Phase 10 Stage 1).")
     p.add_argument("--vl5-cache", default=str(CACHE_FILE_VL5), help="Path to the 5-prompt multimodal reference cache. Per-model: the 0.8B and the 35B-A3B need separate caches (different tokenizer positions and tower).")
     p.add_argument("--vl-image", default=str(VL_FIXTURE_IMAGE), help="Fixed image fixture for --reference-vl.")
+    p.add_argument("--vl-video-cache", default="reference_outputs_vl_video.pt", help="Path to the multimodal VIDEO reference cache. Separate from --vl5-cache: a clip is grid_t vision blocks, so it exercises multi-block prompts that the image cache cannot.")
+    p.add_argument("--vl-video-frames", type=int, default=VL_VIDEO_FRAMES, help="Frames in the synthetic panning clip for --reference-vl-video.")
     p.add_argument("--vl-query", default=VL_FIXED_QUERY, help="Fixed text query paired with the image fixture.")
 
     p.add_argument("--prefix-cache-mode", default=None, choices=["disable", "radix"], help="Override the engine prefix_cache_mode. Matters for hybrid (RNNState) models: 'radix' is the default and gives max_history=64, 'disable' clamps it to 1. Gate any change to recurrent-state handling under BOTH.")
@@ -1249,6 +1267,145 @@ def run_reference_vl5(args: argparse.Namespace) -> None:
     print(f"[ref-vl5] Cache size: {cache_path.stat().st_size / 1e6:.1f} MB")
 
 
+def _panning_frames(image_path: Path, num_frames: int):
+    """A window panned across the fixture — the same clip `scripts/vl_video_gate.py` uses.
+
+    Real motion and recognisable content: noise frames exercise the same code while
+    telling you nothing about whether the model saw anything, and a still clip cannot
+    distinguish a correct temporal layout from one that collapses the frames.
+    """
+    import numpy as np
+    from PIL import Image
+
+    full = Image.open(image_path).convert("RGB")
+    width, height = full.size
+    window = int(width * 0.75)
+    frames = []
+    for i in range(num_frames):
+        left = round((width - window) * (i / max(1, num_frames - 1)))
+        frames.append(
+            np.asarray(full.crop((left, 0, left + window, height)), dtype=np.uint8)
+        )
+    return frames
+
+
+def run_reference_vl_video(args: argparse.Namespace) -> None:
+    """Build a multimodal **video** reference cache.
+
+    The image cache (`--reference-vl5`) is one vision block per prompt. A clip is
+    `grid_t` blocks, each preceded by a timestamp, so this is the only reference that
+    exercises multi-block prompts, per-block position advance, and the timestamp text.
+
+    Frames are pre-sampled and handed over with `do_sample_frames=False`, so HF and MLC
+    see byte-identical pixels: sampling depends on container metadata that a frame list
+    does not carry, and letting each side sample independently would compare two
+    different videos. HF then warns that it is defaulting to `fps=24` for the timestamps
+    — that is fine and deliberate, because the MLC path takes the same fallback, so the
+    prompts still agree. It is recorded in the cache so a reader is not surprised.
+    """
+    cache_path = Path(args.vl_video_cache)
+    if cache_path.exists() and not args.regen:
+        print(f"[ref-vlv] Cache exists at {cache_path}. Use --regen to rebuild. Exiting.")
+        return
+
+    image_path = Path(args.vl_image)
+    if not image_path.exists():
+        print(f"[ref-vlv] Image fixture not found at {image_path}.")
+        sys.exit(1)
+
+    frames = _panning_frames(image_path, args.vl_video_frames)
+    print(f"[ref-vlv] Clip: {len(frames)} frames of {frames[0].shape[1]}x{frames[0].shape[0]} "
+          f"panned across {image_path}")
+    print(f"[ref-vlv] {len(VL_VIDEO_QUERIES)} queries × {GREEDY_N} greedy tokens")
+
+    model, processor = _load_hf_vl(args.model, args.dtype, args.device)
+    components = _resolve_vl_components(model)
+
+    per_prompt = []
+    for q_idx, query in enumerate(VL_VIDEO_QUERIES):
+        print(f"\n[ref-vlv] === prompt {q_idx + 1}/{len(VL_VIDEO_QUERIES)}: {query!r} ===")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "video", "video": frames},
+                    {"type": "text", "text": query},
+                ],
+            },
+        ]
+        chat_text = processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        inputs = processor(
+            text=[chat_text], videos=[frames], padding=True, return_tensors="pt",
+            do_sample_frames=False,
+        ).to(args.device)
+        video_grid_thw = inputs["video_grid_thw"]
+
+        rope_position_ids, rope_deltas = components["get_rope_index"](
+            inputs["input_ids"],
+            image_grid_thw=inputs.get("image_grid_thw"),
+            video_grid_thw=video_grid_thw,
+            attention_mask=inputs.get("attention_mask"),
+            mm_token_type_ids=inputs.get("mm_token_type_ids"),
+        )
+
+        prefill_out = model(**inputs, use_cache=False)
+        prefill_logits_last = prefill_out.logits[0, -1].detach().cpu().to(torch.float32)
+
+        gen = model.generate(
+            **inputs, max_new_tokens=GREEDY_N, do_sample=False,
+            return_dict_in_generate=True, output_logits=True,
+        )
+        full = gen.sequences[0]
+        prompt_len = inputs["input_ids"].shape[1]
+        new_tokens = full[prompt_len:].detach().cpu().tolist()
+        new_text = processor.batch_decode([full[prompt_len:]], skip_special_tokens=True)[0]
+
+        margins: list[float] = []
+        for step_logits in gen.logits:
+            top2 = torch.topk(step_logits[0].detach().float(), k=2)
+            margins.append(float(top2.values[0] - top2.values[1]))
+        wide = sum(m >= VL_DEFAULT_TAU for m in margins)
+        med = sorted(margins)[len(margins) // 2] if margins else float("nan")
+        grid = video_grid_thw.detach().cpu().numpy()
+        print(f"[ref-vlv] grid {grid.tolist()} -> {int(grid[0][0])} vision block(s); "
+              f"{prompt_len} prompt tokens")
+        print(f"[ref-vlv] {len(new_tokens)} tokens; text: {new_text!r}")
+        print(f"[ref-vlv]   margins: {wide}/{len(margins)} at >= {VL_DEFAULT_TAU} "
+              f"(median {med:.2f})")
+
+        per_prompt.append({
+            "margins": margins,
+            "query": query,
+            "chat_text": chat_text,
+            "input_ids": inputs["input_ids"].detach().cpu().numpy(),
+            "video_grid_thw": grid,
+            "rope_position_ids": rope_position_ids.detach().cpu().numpy(),
+            "rope_deltas": rope_deltas.detach().cpu().numpy(),
+            "prefill_logits_last": prefill_logits_last.numpy(),
+            "generated_token_ids": new_tokens,
+            "generated_text": new_text,
+        })
+
+    import numpy as np
+
+    cache = {
+        "model_id": args.model,
+        "dtype": args.dtype,
+        "image_path": str(image_path),
+        "frames": np.stack(frames),
+        "n_frames": len(frames),
+        "sampled_by_hf": False,
+        "fps_note": "frames pre-sampled; HF and MLC both fall back to fps=24 for timestamps",
+        "n_prompts": len(VL_VIDEO_QUERIES),
+        "prompts": per_prompt,
+    }
+    torch.save(cache, cache_path)
+    print(f"\n[ref-vlv] Saved {len(VL_VIDEO_QUERIES)}-prompt video cache to {cache_path}")
+    print(f"[ref-vlv] Cache size: {cache_path.stat().st_size / 1e6:.1f} MB")
+
+
 def run_greedy_parity_vl5(args: argparse.Namespace) -> None:
     """Drive the compiled VL lib on each of the 5 prompts and aggregate."""
     cache_path = Path(args.vl5_cache)
@@ -1934,6 +2091,8 @@ def main() -> None:
         run_mrope_collapse(args)
     elif args.reference_vl5:
         run_reference_vl5(args)
+    elif args.reference_vl_video:
+        run_reference_vl_video(args)
     elif args.greedy_parity_vl5:
         run_greedy_parity_vl5(args)
     elif args.perf_vl5:

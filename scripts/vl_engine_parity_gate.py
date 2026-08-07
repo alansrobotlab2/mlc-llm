@@ -73,89 +73,161 @@ DEFAULT_CACHE = "reference_outputs_vl5.pt"
 TAU = 2.0
 
 
-def _split_prompt(input_ids: np.ndarray, image_token_id: int, vision_start_token_id: int):
-    """Split HF's flat `input_ids` into the engine's `[prefix, image, suffix]` shape.
+def _segment_prompt(input_ids: np.ndarray, pad_token_id: int, vision_start_token_id: int):
+    """Split HF's flat `input_ids` into alternating text runs and vision-pad runs.
 
-    HF writes the image as a literal run of `<|image_pad|>`; the engine carries an
-    `ImageData` that it expands to the same number of slots. The run must be contiguous
-    and immediately preceded by `<|vision_start|>` — that is the token mRoPE locates
-    images by, and `compute_mrope_payload` refuses a prompt where it is missing.
+    HF writes each vision block as a literal run of `<|image_pad|>` / `<|video_pad|>`; the
+    engine carries a `Data` that it expands to the same number of slots. Every run must be
+    immediately preceded by `<|vision_start|>` — that is the token mRoPE locates blocks by,
+    and `compute_mrope_payload` refuses a prompt where it is missing.
+
+    Returns `(text_segments, pad_counts)` with `len(text_segments) == len(pad_counts) + 1`.
+    An image is the one-block case; a clip is `grid_t` blocks separated by timestamp text,
+    which is why this is a general segmentation rather than the old prefix/suffix pair.
     """
-    pad = np.flatnonzero(input_ids == image_token_id)
+    pad = np.flatnonzero(input_ids == pad_token_id)
     if pad.size == 0:
-        raise ValueError("the cached prompt has no image pad tokens")
-    if not np.all(np.diff(pad) == 1):
-        raise ValueError("the image pad run is not contiguous; this gate assumes one image")
-    if input_ids[pad[0] - 1] != vision_start_token_id:
-        raise ValueError(
-            f"the pad run is preceded by {input_ids[pad[0] - 1]}, not "
-            f"vision_start={vision_start_token_id}"
-        )
-    return input_ids[: pad[0]].tolist(), input_ids[pad[-1] + 1 :].tolist(), int(pad.size)
+        raise ValueError("the cached prompt has no vision pad tokens")
+
+    # Contiguous runs of pad positions.
+    breaks = np.flatnonzero(np.diff(pad) != 1)
+    starts = np.concatenate(([pad[0]], pad[breaks + 1]))
+    ends = np.concatenate((pad[breaks], [pad[-1]]))  # inclusive
+
+    text_segments = []
+    pad_counts = []
+    cursor = 0
+    for start, end in zip(starts, ends):
+        if input_ids[start - 1] != vision_start_token_id:
+            raise ValueError(
+                f"the pad run at {start} is preceded by {int(input_ids[start - 1])}, not "
+                f"vision_start={vision_start_token_id}"
+            )
+        text_segments.append(input_ids[cursor:start].tolist())
+        pad_counts.append(int(end - start + 1))
+        cursor = end + 1
+    text_segments.append(input_ids[cursor:].tolist())
+    return text_segments, pad_counts
 
 
-def _make_image(cache, config: dict, model_dir: str):
-    """Preprocess the fixture once; the tensors are rebuilt per request, the math is not."""
+def _prompt_builder(cache_prompt, blocks_factory, pad_token_id: int, vision_start: int):
+    """A closure returning the engine-shaped prompt, optionally extended by more tokens.
+
+    Teacher forcing appends the reference's next tokens to the final text segment, so the
+    whole prompt has to be rebuilt per step; this keeps that in one place for both
+    modalities. `blocks_factory` returns freshly-built `Data` objects each call — the
+    tensors are rebuilt per request, the preprocessing is not.
+    """
+    ids = np.asarray(cache_prompt["input_ids"][0])
+    texts, pads = _segment_prompt(ids, pad_token_id, vision_start)
+
+    def build(extra=()):
+        blocks = blocks_factory()
+        if len(blocks) != len(pads):
+            raise ValueError(
+                f"the prompt marks {len(pads)} vision block(s) but preprocessing produced "
+                f"{len(blocks)}"
+            )
+        for i, (block, count) in enumerate(zip(blocks, pads)):
+            if block.embed_size != count:
+                raise ValueError(
+                    f"block {i} resolves {block.embed_size} slots but the reference prompt "
+                    f"reserves {count}"
+                )
+        parts = []
+        last = len(texts) - 1
+        for i, segment in enumerate(texts):
+            tokens = list(segment) + (list(extra) if i == last else [])
+            if tokens:
+                parts.append(data.TokenData(tokens))
+            if i < len(blocks):
+                parts.append(blocks[i])
+        return parts
+
+    return build, pads
+
+
+def _as_image_data(pre, spatial_merge_size: int) -> "data.ImageData":
+    return data.ImageData(
+        tvm.runtime.tensor(pre.pixel_values),
+        pre.num_image_tokens(spatial_merge_size),
+        aux=(
+            tvm.runtime.tensor(pre.pos_embeds),
+            tvm.runtime.tensor(pre.rotary_cos),
+            tvm.runtime.tensor(pre.rotary_sin),
+        ),
+        grid_thw=pre.image_grid_thw,
+    )
+
+
+def _make_blocks_factory(cache, config: dict, model_dir: str, is_video: bool):
+    """Preprocess the fixture once; the tensors are rebuilt per request, the math is not.
+
+    An image is one block. A clip is `grid_t` blocks — the tower treats each temporal
+    patch as its own attention window, so they go through the identical `ImageData` path
+    (measured: 0.0 difference between a clip in one pass and its patches separately).
+    """
     from mlc_llm.model.qwen3_5_vl.qwen3_5_vl_image import (
         QWEN3_VL_MAX_PIXELS,
         QWEN3_VL_MIN_PIXELS,
+        QWEN3_VL_VIDEO_MAX_PIXELS,
+        QWEN3_VL_VIDEO_MIN_PIXELS,
         preprocess_image,
+        preprocess_video,
+        split_temporal_blocks,
     )
     from mlc_llm.serve.data import _load_qwen3_vl_pos_embed
 
     vc = config["model_config"]["vision_config"]
-    rgb = np.asarray(Image.open(cache["image_path"]).convert("RGB"), dtype=np.uint8)
-    pre = preprocess_image(
-        rgb,
+    merge = int(vc["spatial_merge_size"])
+    common = dict(
         pos_embed_weight=_load_qwen3_vl_pos_embed({"_model_dir": model_dir}),
         patch_size=int(vc["patch_size"]),
         temporal_patch_size=int(vc["temporal_patch_size"]),
-        spatial_merge_size=int(vc["spatial_merge_size"]),
+        spatial_merge_size=merge,
         vision_hidden_size=int(vc["hidden_size"]),
         vision_num_heads=int(vc["num_heads"]),
         num_position_embeddings=int(vc.get("num_position_embeddings", 2304)),
+    )
+
+    if is_video:
+        # The cache stores the exact frames HF saw, so neither side re-samples and both
+        # preprocess identical pixels.
+        pre = preprocess_video(
+            np.asarray(cache["frames"]),
+            min_pixels=int(vc.get("video_min_pixels", QWEN3_VL_VIDEO_MIN_PIXELS)),
+            max_pixels=int(vc.get("video_max_pixels", QWEN3_VL_VIDEO_MAX_PIXELS)),
+            **common,
+        )
+        parts = split_temporal_blocks(pre)
+        return (lambda: [_as_image_data(p, merge) for p in parts]), pre.image_grid_thw, len(parts)
+
+    rgb = np.asarray(Image.open(cache["image_path"]).convert("RGB"), dtype=np.uint8)
+    pre = preprocess_image(
+        rgb,
         min_pixels=int(vc.get("min_pixels", QWEN3_VL_MIN_PIXELS)),
         max_pixels=int(vc.get("max_pixels", QWEN3_VL_MAX_PIXELS)),
+        **common,
     )
-    embed_size = pre.num_image_tokens(int(vc["spatial_merge_size"]))
-
-    def build() -> data.ImageData:
-        return data.ImageData(
-            tvm.runtime.tensor(pre.pixel_values),
-            embed_size,
-            aux=(
-                tvm.runtime.tensor(pre.pos_embeds),
-                tvm.runtime.tensor(pre.rotary_cos),
-                tvm.runtime.tensor(pre.rotary_sin),
-            ),
-            grid_thw=pre.image_grid_thw,
-        )
-
-    return build, embed_size, pre.image_grid_thw
+    return (lambda: [_as_image_data(pre, merge)]), pre.image_grid_thw, 1
 
 
-def check_positions(cache, config: dict, build_image, ftokenize) -> bool:
+def check_positions(cache, config: dict, builders, ftokenize) -> bool:
     """Gate A: the engine's own mRoPE payload vs HF's, exactly."""
-    model_config = config["model_config"]
-    image_token_id = int(model_config["image_token_id"])
-    vision_start = int(model_config["vision_start_token_id"])
-
     print("\n[gate A] engine-computed mRoPE positions vs HF's cached reference")
-    print(f"{'prompt':>7}{'len':>7}{'positions':>12}{'delta':>10}{'ref delta':>11}")
+    print(f"{'prompt':>7}{'len':>7}{'blocks':>8}{'positions':>12}{'delta':>10}{'ref delta':>11}")
     ok = True
     for i, p in enumerate(cache["prompts"]):
         ids = np.asarray(p["input_ids"][0])
-        prefix, suffix, n_pad = _split_prompt(ids, image_token_id, vision_start)
-        image = build_image()
-        if image.embed_size != n_pad:
-            print(
-                f"[gate A] FAIL prompt {i + 1}: the tower resolves {image.embed_size} slots "
-                f"but the reference prompt has {n_pad} pad tokens"
-            )
+        try:
+            prompt = builders[i](())
+        except ValueError as exc:
+            # A block-count or slot-count disagreement, which is a real failure and not an
+            # exception to let escape — report it per prompt and keep going.
+            print(f"[gate A] FAIL prompt {i + 1}: {exc}")
             ok = False
             continue
-
-        prompt = [data.TokenData(prefix), image, data.TokenData(suffix)]
+        n_blocks = sum(1 for part in prompt if isinstance(part, data.ImageData))
         positions, delta = compute_mrope_payload(prompt, config, ftokenize)
         ours = np.asarray(positions.numpy(), dtype=np.int64)
         ref = np.asarray(p["rope_position_ids"], dtype=np.int64).reshape(3, -1)
@@ -165,7 +237,7 @@ def check_positions(cache, config: dict, build_image, ftokenize) -> bool:
         same_delta = int(delta) == ref_delta
         ok &= same_pos and same_delta
         print(
-            f"{i + 1:>7}{len(ids):>7}"
+            f"{i + 1:>7}{len(ids):>7}{n_blocks:>8}"
             f"{('MATCH' if same_pos else 'DIFFER'):>12}{int(delta):>10}{ref_delta:>11}"
         )
         if not same_pos:
@@ -277,12 +349,8 @@ def _decode_batch_histogram(engine) -> dict[int, int]:
     return histogram
 
 
-def check_teacher_forced(engine, cache, config: dict, build_image, args) -> bool:
+def check_teacher_forced(engine, cache, config: dict, builders, args) -> bool:
     """Gate B: every reference position, re-scored through the engine."""
-    model_config = config["model_config"]
-    image_token_id = int(model_config["image_token_id"])
-    vision_start = int(model_config["vision_start_token_id"])
-
     batch = max(1, int(args.batch))
     print(f"\n[gate B] teacher-forced agreement through the engine (batch={batch})")
     if batch > 1:
@@ -300,8 +368,7 @@ def check_teacher_forced(engine, cache, config: dict, build_image, args) -> bool
     ttft_spreads: list[float] = []
     ttft_means: list[float] = []
     for i, p in enumerate(cache["prompts"]):
-        ids = np.asarray(p["input_ids"][0])
-        prefix, suffix, _ = _split_prompt(ids, image_token_id, vision_start)
+        build = builders[i]
         ref_toks = list(p["generated_token_ids"])
         ref_margins = list(p.get("margins", []))
         if args.max_steps:
@@ -314,18 +381,9 @@ def check_teacher_forced(engine, cache, config: dict, build_image, args) -> bool
             chunk = list(range(start, min(start + batch, len(ref_toks))))
             jobs = []
             for step in chunk:
-                jobs.append(
-                    (
-                        str(request_id),
-                        [
-                            data.TokenData(prefix),
-                            build_image(),
-                            # Teacher forcing: the *reference's* tokens, never our own.
-                            data.TokenData(suffix + ref_toks[:step]),
-                        ],
-                        1,
-                    )
-                )
+                # Teacher forcing: the prompt is extended by the *reference's* tokens,
+                # never our own.
+                jobs.append((str(request_id), build(ref_toks[:step]), 1))
                 request_id += 1
             collector, engine_steps = _run_group(engine, jobs)
             prompt_steps.append(engine_steps)
@@ -407,7 +465,7 @@ def _matching_prefix(got: list[int], ref: list[int]) -> int:
     return run
 
 
-def _free_running(engine, cache, config: dict, build_image, batch: int, tag: str):
+def _free_running(engine, cache, config: dict, builders, batch: int, tag: str):
     """Decode every cached prompt free-running with `batch` requests in flight.
 
     Returns `{prompt_index: [trajectory, ...]}` — a list because reaching a batch wider
@@ -415,16 +473,8 @@ def _free_running(engine, cache, config: dict, build_image, batch: int, tag: str
     share the kernel with each other, so if they disagree the cause is cross-talk rather
     than reduction order.
     """
-    model_config = config["model_config"]
-    image_token_id = int(model_config["image_token_id"])
-    vision_start = int(model_config["vision_start_token_id"])
     prompts = cache["prompts"]
-
-    split = {}
-    for i, p in enumerate(prompts):
-        ids = np.asarray(p["input_ids"][0])
-        prefix, suffix, _ = _split_prompt(ids, image_token_id, vision_start)
-        split[i] = (prefix, suffix, list(p["generated_token_ids"]))
+    ref_tokens = {i: list(p["generated_token_ids"]) for i, p in enumerate(prompts)}
 
     # Enough repetitions that a group can actually be `batch` wide, then chunked so each
     # group mixes *different* images wherever it can — a batch of one image repeated
@@ -438,13 +488,8 @@ def _free_running(engine, cache, config: dict, build_image, batch: int, tag: str
         chunk = order[start : start + batch]
         jobs = []
         for slot, i in enumerate(chunk):
-            prefix, suffix, ref_toks = split[i]
             jobs.append(
-                (
-                    f"{tag}-{start + slot}-p{i}",
-                    [data.TokenData(prefix), build_image(), data.TokenData(suffix)],
-                    len(ref_toks),
-                )
+                (f"{tag}-{start + slot}-p{i}", builders[i](()), len(ref_tokens[i]))
             )
         before = _decode_batch_histogram(engine)
         collector, _steps = _run_group(engine, jobs)
@@ -462,7 +507,7 @@ def _free_running(engine, cache, config: dict, build_image, batch: int, tag: str
     return trajectories, achieved
 
 
-def check_free_running(engine, cache, config: dict, build_image, args) -> bool:
+def check_free_running(engine, cache, config: dict, builders, args) -> bool:
     """The same prompts decoded free-running — diagnostic at batch 1, a gate at batch > 1.
 
     Gate B teacher-forces by *extending the prompt*, so every position it scores goes
@@ -488,7 +533,7 @@ def check_free_running(engine, cache, config: dict, build_image, args) -> bool:
     batch = max(1, int(args.batch))
 
     print("\n[diag] free-running (decode path), reference trajectory as the target")
-    base, _ = _free_running(engine, cache, config, build_image, 1, "free1")
+    base, _ = _free_running(engine, cache, config, builders, 1, "free1")
     print(f"{'prompt':>7}{'steps':>8}{'matching prefix':>17}{'total':>8}")
     ref_toks_by_prompt = {
         i: list(p["generated_token_ids"]) for i, p in enumerate(cache["prompts"])
@@ -504,7 +549,7 @@ def check_free_running(engine, cache, config: dict, build_image, args) -> bool:
         return True
 
     print(f"\n[gate D] free-running at batch {batch} — the batched decode kernel")
-    batched, achieved = _free_running(engine, cache, config, build_image, batch, f"free{batch}")
+    batched, achieved = _free_running(engine, cache, config, builders, batch, f"free{batch}")
     top = max(achieved) if achieved else 0
     print(
         f"{'':7}widest decode batch actually executed: {top} "
@@ -618,14 +663,33 @@ def main() -> int:
     cache = torch.load(args.cache, weights_only=False)
     print(f"[gate] model={args.model_dir}\n[gate] cache={args.cache} ({cache['n_prompts']} prompts)")
 
-    build_image, embed_size, grid_thw = _make_image(cache, config, args.model_dir)
-    print(f"[gate] image={cache['image_path']} grid_thw={grid_thw} embed_size={embed_size}")
+    # A video cache carries `frames`; an image cache carries `image_path`. Inferred rather
+    # than flagged so the two caches cannot be run against the wrong builder.
+    is_video = "frames" in cache
+    factory, grid_thw, n_blocks = _make_blocks_factory(
+        cache, config, args.model_dir, is_video
+    )
+    pad_token_id = int(
+        model_config["video_token_id"] if is_video else model_config["image_token_id"]
+    )
+    vision_start = int(model_config["vision_start_token_id"])
+    if is_video:
+        print(
+            f"[gate] video={cache['image_path']} {cache['n_frames']} frames -> "
+            f"grid_thw={grid_thw}, {n_blocks} vision block(s) per prompt"
+        )
+    else:
+        print(f"[gate] image={cache['image_path']} grid_thw={grid_thw}")
+
+    builders = [
+        _prompt_builder(p, factory, pad_token_id, vision_start)[0] for p in cache["prompts"]
+    ]
 
     # `create_request` needs a tokenizer only for TextData, and this gate feeds TokenData.
     def _ftokenize(text):
         raise AssertionError(f"unexpected TextData in the gate's prompt: {text!r}")
 
-    if not check_positions(cache, config, build_image, _ftokenize):
+    if not check_positions(cache, config, builders, _ftokenize):
         return 1
     if args.positions_only:
         return 0
@@ -643,9 +707,9 @@ def main() -> int:
             prefix_cache_mode=args.prefix_cache, max_num_sequence=slots
         ),
     )
-    passed = check_teacher_forced(engine, cache, config, build_image, args)
+    passed = check_teacher_forced(engine, cache, config, builders, args)
     if args.free_running:
-        passed &= check_free_running(engine, cache, config, build_image, args)
+        passed &= check_free_running(engine, cache, config, builders, args)
     return 0 if passed else 1
 
 

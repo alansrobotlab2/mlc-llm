@@ -74,12 +74,11 @@ section's previous wording pointed the wrong way. Qwen3.5 splits a clip into one
 `[T, h, w]` + `second_per_grid_ts` convention, which is what `mrope.py`'s temporal branch
 implements and which is dead code for this family. Video also has its own volume-based resize
 rule and its own pixel budget. Both now match HF exactly, on the host, with no GPU and no video
-file. **Video now runs end to end** — an 8-frame clip through the tower and the LM answers *"a young
-lynx … walking through snow"*, and a static clip reproduces the image path's tensors bit-exactly.
-None of the video work needed an engine change, because the tower is per-patch independent
-(measured 0.0) and a clip is just N `ImageData` plus timestamp text. **What remains: a
-token-level parity number (needs a video reference cache), and a container decoder if mp4 input
-is wanted.**
+file. **Video is done.** It runs end to end, and against an HF reference built with a clip it scores
+**29/29 teacher-forced with free-running reproducing the trajectory completely**, on prompts of
+2 vision blocks each. None of it needed an engine change: the tower is per-patch independent
+(measured 0.0), so a clip is just N `ImageData` plus timestamp text. **What remains is a
+container decoder if mp4 input is wanted — a dependency decision, not a design one.**
 
 That work also turned up a live bug in the shipped **image** path: we were calling torchvision
 v1's `resize` where HF binds v2, which are different resamplers (trap 23). Image `pixel_values`
@@ -126,7 +125,8 @@ against HF went 8.09e-3 → **2.43e-4**; no generated token changed, and every g
 | Video — prompt assembly | ✅ **done** — a clip is N `ImageData` plus timestamp text; the tower is per-patch independent (measured 0.0), so **no C++ / `VideoData` was needed** (§5.6) |
 | Video — `video_url` request surface | ✅ **done** for GIF/WebP/APNG and frame lists; `gen_config` stamps the video budget (§5.6). A real container raises with the install line |
 | Video — end to end | ✅ **a clip runs through the tower and the LM** — `vl_video_gate.py`, 4 checks incl. bit-exact static-clip equivalence (§5.6) |
-| Video — token-level parity, container decoder | ❌ parity needs a video reference cache; the decoder is a dependency decision (`pip install av`) |
+| Video — token-level parity vs HF | ✅ **29/29 teacher-forced and free-running complete**, on 2-block prompts (§5.6) |
+| Video — container decoder | ❌ a dependency decision (`pip install av`); GIF/WebP/APNG and frame lists work without it |
 
 ### Reproduce the build
 
@@ -197,6 +197,12 @@ python tests/multimodal/test_preproc_parity.py
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_position_ids_vs_hf.py \
   tests/multimodal/test_mrope_payload_marker_check.py \
   tests/python/conversation_template/test_qwen3_5_vl_template.py -q
+
+# VIDEO token-level parity vs HF, on 2-block prompts          (§5.6)
+python validate.py --reference-vl-video --model Qwen/Qwen3.5-0.8B --device cuda:0   # ~4 min
+python scripts/vl_engine_parity_gate.py --cache reference_outputs_vl_video.pt --free-running
+#   ⚠ --vl-video-frames 8 is NOT affordable here: (4,42,44) = 7392 patches OOM-kills the HF
+#   reference silently, with no traceback. 4 frames = 2 blocks, which is all multi-block needs.
 
 # a VIDEO through the tower and the LM                        (§5.6; ~3 min on the 0.8B)
 python scripts/vl_video_gate.py --prompt-only   # checks 1-2 alone: no GPU, seconds
@@ -293,8 +299,8 @@ ranking is not.
 
 | # | | why here |
 |---|---|---|
-| 1 | **§5.6 video — token-level parity** ⬅ **START HERE** | video now **runs end to end** and every host-side check is exact against HF (§5.6). What is missing is a *number* on the generated tokens, the way `vl_teacher_forced_gate.py` gives one for images — needs a video reference cache, which `validate.py` does not build yet |
-| 2 | **Batched *prefill*, numerically** | gate D covers batched decode; the engine prefills one image-bearing request per step, so the batched prefill path has never been exercised at all (§5.5.1). Needs either a text-only arm or admission changed to co-locate image prefills |
+| 1 | **Batched *prefill*, numerically** ⬅ **START HERE** | video is **done**: positions, preprocessing, prompt, the `video_url` surface, end-to-end, and 29/29 token parity (§5.6). The remaining correctness gap is the one from §5.5.1 — the engine prefills one image-bearing request per step, so the batched prefill path has never been exercised |
+| 2 | **A video container decoder** | `pip install av` into `_load_video_frames`'s single extension point, if mp4 input is wanted. Purely a dependency decision |
 | 3 | §5.7 perf | additive, off the correctness path. Note §5.5.1's finding that concurrent VL ttft is additive — the tower does not overlap across requests |
 | — | ~~Recompile the 35B VL~~ | ✅ done — `lib_vl_batchfix.so`. It does **not** enable concurrency; the 35B is batch-1 by design (§5.5.2) |
 | — | ~~A numerical gate at batch > 1~~ | ✅ done — §5.5.1. §5.4's batch-dependent answer did not reproduce and remains unexplained rather than attributed |
@@ -816,16 +822,35 @@ python scripts/vl_video_gate.py --prompt-only   # checks 1-2, no GPU, seconds
 python scripts/vl_video_gate.py --nothink       # all four, ~3 min on the 0.8B
 ```
 
-**What remains for video:**
+#### Token-level parity — ✅ **29/29, and free-running reproduces the reference exactly**
 
-1. **Token-level parity against HF on a video.** This gate proves a clip runs and is coherent,
-   and that pixels and positions are exact against HF on the host — it does **not** put a number
-   on the generated tokens the way `vl_teacher_forced_gate.py` does for images. That needs a
-   reference cache built with a video (~15 min, and `validate.py` currently builds image
-   references only).
-2. **A container decoder** — `pip install av` (or decord) wired into `_load_video_frames`, which
-   has the single extension point for it. A dependency decision, not a design one; GIF/WebP/APNG
-   and frame lists already work without it.
+`validate.py --reference-vl-video` builds `reference_outputs_vl_video.pt`: a 4-frame panning
+clip over the cat fixture, 3 queries, HF fp16. It is the **only reference with multi-block
+prompts** — every prompt is 2 vision blocks separated by timestamp text, ~960 tokens — so it
+exercises per-block position advance and the timestamp layout, which the image cache structurally
+cannot. HF's own answers are sane (*"A cat walks through the snow."*).
+
+`vl_engine_parity_gate.py --cache reference_outputs_vl_video.pt` then runs the same three gates:
+
+| | video (2 blocks/prompt) | image (1 block) |
+|---|---|---|
+| gate A, positions vs HF | **MATCH, 3/3**, delta −880 | MATCH, 5/5 |
+| gate B, teacher-forced | **29/29 (100%)**, 0 disagreements | 182/184, 2 near-ties |
+| free-running | **10/10, 11/11, 8/8 — complete** | 184/184 |
+
+By trap 4 a free-running run that matches the reference *to the end* is teacher-forced and
+free-running at once, so video reads exact on both.
+
+The gate now handles either modality off one code path: `_segment_prompt` splits a flat
+`input_ids` into alternating text runs and vision-pad runs (an image is the one-block case), and
+`_prompt_builder` reassembles them with the blocks. The modality is **inferred from the cache**
+(a video cache carries `frames`) rather than flagged, so the two caches cannot be run against the
+wrong builder. The image numbers above are unchanged by that refactor, which is how it was
+checked.
+
+**What remains for video:** a container decoder — `pip install av` (or decord) wired into
+`_load_video_frames`, which has the single extension point for it. A dependency decision, not a
+design one; GIF/WebP/APNG and frame lists already work without it.
 
 Budget: a 2520-patch image already costs ~979 ms of tower, and frames do not batch across
 requests (§5.5.1), so an 8-frame clip is ~8 s of prefill on the 35B before any text is generated.
@@ -991,7 +1016,10 @@ one copy of the patch layout serves both — **and switched to torchvision v2, t
 takes a key and accepts a frame list) ·
 `python/mlc_llm/interface/gen_config.py` (stamps `video_min_pixels` / `video_max_pixels`) ·
 **new** `tests/multimodal/test_video_url_surface.py` (a client-shaped video request end to end) ·
-**new** `scripts/vl_video_gate.py` (a video through the tower and the LM).
+**new** `scripts/vl_video_gate.py` (a video through the tower and the LM) ·
+`validate.py` (`--reference-vl-video`, `_panning_frames`, `run_reference_vl_video`) ·
+`scripts/vl_engine_parity_gate.py` (`_segment_prompt` / `_prompt_builder` generalise the
+one-image split to N blocks; modality inferred from the cache).
 
 **Changed (earlier):**
 `python/mlc_llm/model/qwen3_5_moe/{qwen3_5_moe_model,qwen3_5_moe_loader}.py` (position_ids thread;
