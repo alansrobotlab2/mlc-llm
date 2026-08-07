@@ -373,21 +373,124 @@ def _open_url_bytes(url: str) -> bytes:
     raise ValueError(f"Unsupported video URL format: {url}")
 
 
-def _load_video_frames(url) -> "Tuple[List, Optional[float]]":  # noqa: UP006,UP037
+class _LazyContainerFrames:
+    """A decoded container's frames, materialized only where they are indexed.
+
+    ``len()`` is the container's **source** frame count, which is what
+    `sample_frame_indices` has to see — it samples at the source fps, and
+    `video_timestamps` then labels patches by source index. `__getitem__` decodes only
+    the frames sampling actually kept, so a long clip never lands on the heap whole:
+    HF's `read_video_pyav` gets the same property by sampling before it decodes, and
+    this reaches it without changing `_load_video_frames`'s ``(frames, fps)`` contract.
+
+    Indexing is expected to be ascending — `np.linspace` output is sorted — so decode is
+    a single forward pass with a cursor. A backwards index re-seeks rather than failing.
+    """
+
+    def __init__(self, container, total: int):
+        self._container = container
+        self._total = total
+        self._decoder = None
+        self._cursor = -1
+        self._frame = None
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __getitem__(self, index: int):
+        import numpy as np
+
+        if index < 0:
+            index += self._total
+        if not 0 <= index < self._total:
+            raise IndexError(f"frame {index} of {self._total}")
+        if self._decoder is None or index < self._cursor:
+            self._container.seek(0)
+            self._decoder = self._container.decode(video=0)
+            self._cursor = -1
+        while self._cursor < index:
+            try:
+                self._frame = next(self._decoder)
+            except StopIteration as exc:
+                # `stream.frames` is a header count and can overstate a truncated file.
+                raise ValueError(
+                    f"video ended at frame {self._cursor + 1} but its header claims "
+                    f"{self._total}; the file is truncated. Refusing to caption a "
+                    "partial clip."
+                ) from exc
+            self._cursor += 1
+        return np.asarray(self._frame.to_ndarray(format="rgb24"), dtype=np.uint8)
+
+
+def _decode_container(raw: bytes) -> "Tuple[object, Optional[float]]":  # noqa: UP006,UP037
+    """A real container (mp4/mkv/webm/…) through PyAV, as ``(frames, source_fps)``.
+
+    Frame count and fps come from the stream header, so sampling is decided before any
+    decoding happens and only the kept frames are ever decoded (`_LazyContainerFrames`).
+    Streams whose header carries no frame count — fragmented MP4, some MKV, anything
+    live-muxed — report 0, and there is no way to sample without a total, so those are
+    counted by decoding through once.
+    """
+    from io import BytesIO
+
+    try:
+        import av
+    except ImportError as exc:
+        raise ValueError(
+            "Could not decode this video. PIL handles animated GIF/WebP/APNG and a list "
+            "of per-frame image URLs; a real container (mp4/mkv/webm) needs a decoder — "
+            "`pip install av` — and no fallback is attempted so a partial decode cannot "
+            "be mistaken for the whole clip."
+        ) from exc
+
+    import numpy as np
+
+    try:
+        container = av.open(BytesIO(raw))
+        stream = container.streams.video[0]
+    except Exception as exc:  # noqa: BLE001 - av raises its own error hierarchy
+        raise ValueError(
+            f"Could not decode this video: {exc}. It is neither an animated image PIL "
+            "can read nor a container PyAV can open."
+        ) from exc
+
+    # `average_rate` is a Fraction, or None on a stream with no declared rate. None
+    # propagates to HF's 24 fallback in `sample_frame_indices`, same as an animated
+    # image with no per-frame duration.
+    source_fps = float(stream.average_rate) if stream.average_rate else None
+    total = int(stream.frames or 0)
+    if total > 0:
+        return _LazyContainerFrames(container, total), source_fps
+
+    frames = [
+        np.asarray(frame.to_ndarray(format="rgb24"), dtype=np.uint8)
+        for frame in container.decode(video=0)
+    ]
+    if not frames:
+        raise ValueError("this container decoded to zero frames")
+    return frames, source_fps
+
+
+def _load_video_frames(url) -> "Tuple[object, Optional[float]]":  # noqa: UP006,UP037
     """Decode a video into ``(frames, source_fps)``, frames as ``(H, W, 3)`` uint8 arrays.
 
-    Three input forms, none of which needs a container decoder:
+    Four input forms:
 
     * a **list** of image URLs — pre-sampled frames, the form HF also accepts. No fps is
       knowable, so timestamps fall back to HF's 24.
     * a **multi-frame image** (animated GIF / WebP / APNG) — PIL iterates these natively,
       and the per-frame ``duration`` gives a real fps.
     * a single still image — one frame, which is legal and becomes one temporal patch.
+    * a **real container** (mp4/mkv/webm/…) via PyAV, if it is installed.
 
-    A real container (mp4/mkv/webm) needs PyAV or decord, and neither is installed here,
-    so that raises with the install line rather than failing inside PIL. Deliberately not
-    a silent fallback: decoding half a video and captioning it would be worse than an
-    error.
+    PIL is tried first, so every form that worked before a decoder was present still
+    takes exactly the path it did. Nothing falls back silently: a container that will not
+    decode raises, because decoding half a video and captioning it confidently is worse
+    than an error.
+
+    The returned ``frames`` is a sequence, not necessarily a list — the container path
+    returns a lazy one whose ``len()`` is the source frame count but which only decodes
+    what is indexed. Callers may index it and take its length; they may not assume list.
     """
     from io import BytesIO
 
@@ -409,13 +512,8 @@ def _load_video_frames(url) -> "Tuple[List, Optional[float]]":  # noqa: UP006,UP
     raw = _open_url_bytes(url)
     try:
         image = Image.open(BytesIO(raw))
-    except Exception as exc:  # noqa: BLE001 - PIL raises several unrelated types
-        raise ValueError(
-            "Could not decode this video. PIL handles animated GIF/WebP/APNG and a list "
-            "of per-frame image URLs; a real container (mp4/mkv/webm) needs a decoder "
-            "that is not installed — `pip install av` — and no fallback is attempted so "
-            "a partial decode cannot be mistaken for the whole clip."
-        ) from exc
+    except Exception:  # noqa: BLE001 - PIL raises several unrelated types
+        return _decode_container(raw)
 
     frames = [
         np.asarray(frame.convert("RGB"), dtype=np.uint8)

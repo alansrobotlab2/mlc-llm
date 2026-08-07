@@ -6,10 +6,11 @@ same interleaving the model was trained on — a timestamp, then `<|vision_start
 gated (positions, preprocessing, prompt assembly); what this adds is that the request
 shape reaches that layout at all, and that the pieces line up with each other.
 
-No container decoder is installed (no `av`, `decord`, `cv2`, `imageio`, or `ffmpeg`), and
-none is needed: the two input forms exercised here are an animated GIF, which PIL iterates
-natively and which carries a real per-frame duration, and a list of per-frame image URLs.
-A real mp4 must raise with the install line rather than half-decode.
+Two of the input forms need no container decoder at all — an animated GIF, which PIL
+iterates natively and which carries a real per-frame duration, and a list of per-frame
+image URLs — and those are exercised unconditionally. The container tests below skip
+without PyAV, and build their own fixtures with it rather than shipping a binary clip.
+Whatever the source, nothing may half-decode: a clip that will not read has to raise.
 """
 
 from __future__ import annotations
@@ -220,15 +221,183 @@ def test_frame_list_input_needs_no_decoder():
     assert len(blocks) == -(-kept // tps)
 
 
-def test_real_container_raises_with_the_install_line():
-    """mp4 must fail loudly. A half-decoded clip captioned confidently is the bad outcome."""
+def test_corrupt_container_raises_rather_than_half_decoding():
+    """A clip that will not read must fail loudly, decoder present or not.
+
+    The message differs by which is true — an `ftyp` box with no `moov` is a container
+    PyAV rejects at `open`, and without PyAV it is the install line — but the contract
+    that matters is the same either way: a `ValueError`, never a partial clip captioned
+    confidently.
+    """
     from mlc_llm.serve.data import _load_video_frames
 
     fake_mp4 = "data:video/mp4;base64," + base64.b64encode(
         b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + b"\x00" * 64
     ).decode()
-    with pytest.raises(ValueError, match=r"pip install av"):
+    with pytest.raises(ValueError, match=r"Could not decode this video"):
         _load_video_frames(fake_mp4)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Real containers, via PyAV
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _ramp_frames(n: int, size=(64, 48)):
+    """Frames whose colour says which index they are, in steps far above codec noise.
+
+    A 20-level step per frame survives h264's yuv420p round trip (it lands within ~1),
+    so an off-by-one in the lazy decoder is unmistakable rather than a judgement call.
+    """
+    frames = []
+    for i in range(n):
+        arr = np.zeros((size[1], size[0], 3), dtype=np.uint8)
+        arr[:, :, 0] = i * 20
+        arr[:, :, 1] = 255 - i * 20
+        arr[:, :, 2] = i * 7
+        frames.append(arr)
+    return frames
+
+
+def _container_data_url(frames, codec="libx264", fmt="mp4", pix_fmt="yuv420p", fps=10) -> str:
+    """Encode `frames` into an in-memory container and hand it back as a data URL."""
+    av = pytest.importorskip("av")
+
+    buf = io.BytesIO()
+    container = av.open(buf, mode="w", format=fmt)
+    stream = container.add_stream(codec, rate=fps)
+    stream.height, stream.width = frames[0].shape[:2]
+    stream.pix_fmt = pix_fmt
+    for arr in frames:
+        frame = av.VideoFrame.from_ndarray(arr, format="rgb24").reformat(format=pix_fmt)
+        for packet in stream.encode(frame):
+            container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+    container.close()
+    return f"data:video/{fmt};base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def test_mp4_decodes_with_the_header_frame_count_and_fps():
+    """The ordinary case: an mp4 whose header knows its length and rate."""
+    pytest.importorskip("av")
+    from mlc_llm.serve.data import _load_video_frames
+
+    frames, source_fps = _load_video_frames(_container_data_url(_ramp_frames(6), fps=10))
+    assert len(frames) == 6
+    assert source_fps == pytest.approx(10.0)
+    # Order is the thing to prove — the lazy decoder walks a cursor, so a drift would
+    # show up as frame i carrying frame i±1's ramp value.
+    for i in range(6):
+        assert frames[i][:, :, 0].mean() == pytest.approx(i * 20, abs=2)
+
+
+def test_only_the_sampled_frames_are_ever_decoded():
+    """`len()` is the SOURCE count so sampling is right, but decoding is pay-per-index.
+
+    This is the property that keeps a long clip off the heap: HF's `read_video_pyav`
+    gets it by sampling before it decodes, and this gets it by decoding lazily. If the
+    container path ever eagerly materializes, this test is what notices.
+    """
+    pytest.importorskip("av")
+    from mlc_llm.serve.data import _LazyContainerFrames, _load_video_frames
+
+    frames, _ = _load_video_frames(_container_data_url(_ramp_frames(12), fps=10))
+    assert isinstance(frames, _LazyContainerFrames)
+    assert len(frames) == 12
+    # Ascending is the real access pattern (`np.linspace` is sorted); a backwards index
+    # has to re-seek rather than fail, because nothing guarantees it never happens.
+    assert frames[7][:, :, 0].mean() == pytest.approx(140, abs=2)
+    assert frames[2][:, :, 0].mean() == pytest.approx(40, abs=2)
+    with pytest.raises(IndexError):
+        frames[12]  # noqa: B018
+
+
+def test_a_header_with_no_frame_count_is_counted_by_decoding():
+    """Fragmented MP4, some MKV, anything live-muxed: `stream.frames` is 0.
+
+    There is no sampling without a total, so that branch decodes through once to count.
+    A `nut`/`rawvideo` clip reports 0 the same way and is pixel-exact besides, so it
+    doubles as the check that the eager path does not disturb the frames.
+    """
+    pytest.importorskip("av")
+    from mlc_llm.serve.data import _LazyContainerFrames, _load_video_frames
+
+    source = _ramp_frames(6)
+    url = _container_data_url(source, codec="rawvideo", fmt="nut", pix_fmt="rgb24", fps=10)
+    frames, source_fps = _load_video_frames(url)
+    assert not isinstance(frames, _LazyContainerFrames)  # counted, so materialized
+    assert len(frames) == 6
+    assert source_fps == pytest.approx(10.0)
+    for want, got in zip(source, frames):
+        assert np.array_equal(want, got)
+
+
+def test_a_truncated_container_raises_instead_of_returning_short():
+    """`stream.frames` is a header value and can overstate a truncated file.
+
+    Constructed by lying to `_LazyContainerFrames` about the total rather than by
+    corrupting bytes, so the assertion is about the decoder's own guard and not about
+    which way a particular demuxer happens to fail.
+    """
+    av = pytest.importorskip("av")
+    from mlc_llm.serve.data import _LazyContainerFrames
+
+    url = _container_data_url(_ramp_frames(4), fps=10)
+    raw = base64.b64decode(url.split(",", 1)[1])
+    frames = _LazyContainerFrames(av.open(io.BytesIO(raw)), total=9)
+    assert frames[3] is not None
+    with pytest.raises(ValueError, match="truncated"):
+        frames[8]  # noqa: B018
+
+
+def test_a_container_and_the_same_frames_as_a_list_agree():
+    """The container path must feed the pipeline what the always-works path does.
+
+    Lossless `rawvideo`, so the pixels are identical going in and any difference is the
+    plumbing — sampling, ordering, the resize budget — rather than the codec. The frame
+    list has no knowable fps and falls back to 24 while the container reports 10, so
+    sampling is pinned with an explicit `num_frames` to hold that one variable still.
+    """
+    pytest.importorskip("av")
+    from mlc_llm.model.qwen3_5_vl.qwen3_5_vl_image import sample_frame_indices
+    from mlc_llm.serve.data import _load_video_frames
+
+    source = _ramp_frames(6)
+    url = _container_data_url(source, codec="rawvideo", fmt="nut", pix_fmt="rgb24", fps=10)
+    from_container, _ = _load_video_frames(url)
+    from_list, list_fps = _load_video_frames([_array_data_url(a) for a in source])
+
+    assert list_fps is None  # a frame list carries no rate; HF's 24 fallback applies
+    assert len(from_container) == len(from_list)
+    keep = sample_frame_indices(len(source), num_frames=4)
+    for i in keep:
+        assert np.array_equal(from_container[i], from_list[i])
+
+
+def _array_data_url(arr) -> str:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def test_an_mp4_reaches_the_same_layout_a_frame_list_does():
+    """End of the surface: a container in a `video_url` renders real vision blocks."""
+    pytest.importorskip("av")
+    cfg = _config()
+    tps = int(cfg["model_config"]["vision_config"]["temporal_patch_size"])
+    url = _container_data_url(_ramp_frames(6, size=(96, 64)), fps=10)
+
+    prompt = _prompt_for([{"type": "video_url", "video_url": url}])
+    _texts, blocks = _split_blocks(prompt, cfg)
+
+    from mlc_llm.model.qwen3_5_vl.qwen3_5_vl_image import sample_frame_indices
+
+    kept = len(sample_frame_indices(6, source_fps=10.0))
+    assert len(blocks) == -(-kept // tps)
+    assert all(b.grid_thw[0] == 1 for b in blocks)
 
 
 def test_image_and_video_in_one_message():

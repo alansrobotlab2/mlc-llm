@@ -36,6 +36,7 @@ import io
 import json
 import sys
 import types
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -62,7 +63,39 @@ def _gif_uri(frames: list[Image.Image], duration_ms: int) -> str:
     return "data:video/gif;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def _panning_clip(path: str, num_frames: int, duration_ms: int) -> str:
+def _mp4_uri(frames: list[Image.Image], duration_ms: int) -> str:
+    """The same clip as a real container, so the run goes through PyAV.
+
+    The rate is `duration_ms`'s reciprocal, which is what the GIF's per-frame duration
+    means, so the two forms sample and timestamp identically and `--container` changes
+    only which decoder reads the bytes. h264 needs even dimensions, hence the crop.
+    """
+    import av
+
+    fps = Fraction(1000, duration_ms)
+    buf = io.BytesIO()
+    container = av.open(buf, mode="w", format="mp4")
+    stream = container.add_stream("libx264", rate=fps)
+    stream.width = frames[0].width - frames[0].width % 2
+    stream.height = frames[0].height - frames[0].height % 2
+    stream.pix_fmt = "yuv420p"
+    for image in frames:
+        frame = av.VideoFrame.from_ndarray(
+            np.asarray(image.convert("RGB"))[: stream.height, : stream.width], format="rgb24"
+        )
+        for packet in stream.encode(frame):
+            container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+    container.close()
+    return "data:video/mp4;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _clip_uri(frames: list[Image.Image], duration_ms: int, container: str) -> str:
+    return _mp4_uri(frames, duration_ms) if container == "mp4" else _gif_uri(frames, duration_ms)
+
+
+def _panning_clip(path: str, num_frames: int, duration_ms: int, container: str = "gif") -> str:
     """A window panned across the fixture — real motion, recognisable content.
 
     Noise frames would exercise the same code and tell you nothing about whether the model
@@ -75,12 +108,12 @@ def _panning_clip(path: str, num_frames: int, duration_ms: int) -> str:
     for i in range(num_frames):
         left = round((w - win_w) * (i / max(1, num_frames - 1)))
         frames.append(full.crop((left, 0, left + win_w, h)))
-    return _gif_uri(frames, duration_ms)
+    return _clip_uri(frames, duration_ms, container)
 
 
-def _static_clip(path: str, duration_ms: int) -> str:
+def _static_clip(path: str, duration_ms: int, container: str = "gif") -> str:
     image = Image.open(path).convert("RGB")
-    return _gif_uri([image, image], duration_ms)
+    return _clip_uri([image, image], duration_ms, container)
 
 
 def check_static_clip_matches_image(config: dict, image_path: str) -> bool:
@@ -245,8 +278,8 @@ def serve_clips(args, config: dict) -> bool:
             print(f"    {label}: {text[:220]!r}")
             return text
 
-        moving = _panning_clip(args.image, args.frames, args.duration_ms)
-        print(f"\n[3] a {args.frames}-frame panning clip through the engine")
+        moving = _panning_clip(args.image, args.frames, args.duration_ms, args.container)
+        print(f"\n[3] a {args.frames}-frame panning clip ({args.container}) through the engine")
         answer = ask(
             [{"type": "video_url", "video_url": moving},
              {"type": "text", "text": args.query}],
@@ -259,7 +292,7 @@ def serve_clips(args, config: dict) -> bool:
             print("[3] PASS: a video ran through the tower and the LM")
 
         print("\n[4] the static clip and the plain image, side by side")
-        still = _static_clip(args.image, args.duration_ms)
+        still = _static_clip(args.image, args.duration_ms, args.container)
         image_uri = "data:image/jpeg;base64," + base64.b64encode(
             Path(args.image).read_bytes()
         ).decode()
@@ -298,6 +331,11 @@ def main() -> int:
     p.add_argument("--mode", default="interactive", choices=["local", "interactive", "server"])
     p.add_argument("--nothink", action="store_true", help="One-line answers instead of reasoning.")
     p.add_argument("--prompt-only", action="store_true", help="Checks 1-2 only. No GPU.")
+    p.add_argument(
+        "--container", default="gif", choices=["gif", "mp4"],
+        help="How the clip is muxed. `gif` is PIL's own path; `mp4` goes through PyAV, "
+             "at the same rate, so the two differ only in which decoder reads the bytes.",
+    )
     args = p.parse_args()
 
     config = _load_config(args.model_dir)
@@ -308,7 +346,7 @@ def main() -> int:
     print(f"[gate] model={args.model_dir}\n[gate] fixture={args.image}")
 
     ok = check_static_clip_matches_image(config, args.image)
-    clip = _panning_clip(args.image, args.frames, args.duration_ms)
+    clip = _panning_clip(args.image, args.frames, args.duration_ms, args.container)
     ok &= check_prompt_positions(config, clip, args.query, args.nothink)
     if args.prompt_only:
         print(f"\n[gate] {'PASS' if ok else 'FAIL'} (prompt-only)")
