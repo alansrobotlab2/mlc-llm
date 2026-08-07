@@ -300,6 +300,12 @@ def _run_group(engine, jobs: list[tuple[str, list, int]]) -> tuple[_Collector, i
     so it swamps the difference. Decode co-residency has its own direct instrument in
     `_decode_batch_histogram`.
 
+    On Qwen3.5 the answer is always "serialized", and that is correct rather than
+    disappointing: an RNN state caps the prefill batch at one sequence
+    (`batch_prefill_base.cc`), because a recurrent layer cannot run a forward across a
+    sequence boundary. The measurement is kept because it is what *established* that, and
+    because it would notice if the cap were ever lifted.
+
     The step loop is bounded: an engine whose background work has died leaves requests
     unfinished forever, and gate 7 spent real time on exactly that presenting as
     slowness (trap 19). Here it raises.
@@ -438,10 +444,22 @@ def check_teacher_forced(engine, cache, config: dict, builders, args) -> bool:
                 f"[gate B] per-request ttft in a group of {batch}: mean {mean_ttft:.3f}s, "
                 f"spread {spread:.3f}s (co-resident ~0.000s, serialized ~{serial_like:.3f}s)"
             )
-            print(
-                f"[gate B] prefill was "
-                f"{'CO-RESIDENT' if spread < serial_like / 2 else 'SERIALIZED by the engine'}"
-            )
+            serialized = spread >= serial_like / 2
+            print(f"[gate B] prefill was {'SERIALIZED' if serialized else 'CO-RESIDENT'}")
+            if serialized:
+                # Expected, and not a limitation of this gate. Qwen3.5 is a hybrid model, and
+                # `batch_prefill_base.cc` truncates the prefill batch to one sequence whenever
+                # an RNN state is present: `batch_prefill` takes the batch concatenated into a
+                # single `(1, total_len, h)` row, so the GDN recurrence and the causal conv
+                # would run straight across the sequence boundary. One sequence per prefill
+                # forward is the semantics of a recurrent layer, not a missing optimisation.
+                # Decode is unaffected — `BatchDecode` passes `(num_seq, 1, h)` — which is what
+                # gate D exercises and where the throughput is.
+                print(
+                    "[gate B] expected: an RNN state caps the prefill batch at one sequence "
+                    "(batch_prefill_base.cc, `rnn_state_present`). Batched prefill is not "
+                    "reachable on a hybrid model; batched decode is, and gate D covers it."
+                )
 
     wide = [d for d in disagree if not np.isnan(d[2]) and d[2] >= TAU]
     near = [d for d in disagree if not np.isnan(d[2]) and d[2] < TAU]

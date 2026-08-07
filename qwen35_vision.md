@@ -32,15 +32,20 @@ and then turned out never to have been fixable this way: its `batch_decode` is p
 literal batch of 1 to keep a 51× MoE gemv specialisation, so it is single-sequence by
 construction, not by bug (§5.5.2).
 
-Video's position maths turns out to be done as well, once the convention is right: Qwen3.5 splits
-a clip into one `t == 1` block per frame rather than using Qwen2.5-VL's `[T, h, w]`, and under
-that contract our positions match HF exactly (§5.6).
+**Video works too, and needed no engine change at all.** Qwen3.5 splits a clip into one `t == 1`
+block per **temporal patch** (a frame pair) with a timestamp before each, rather than using
+Qwen2.5-VL's `[T, h, w]` + `second_per_grid_ts`; the tower treats each patch as its own attention
+window, so a clip is simply N `ImageData` plus text and every existing path already handled it.
+Against an HF reference built with a clip it scores **29/29 teacher-forced with free-running
+reproducing the trajectory completely** (§5.6).
 
 **Bottom line: the model is correct, measurable, and servable to an ordinary client over HTTP —
-the 0.8B single or concurrent, the 35B single-sequence by design. Video needs preprocessing,
-prompt, and frame decoding, but no new position maths. The one loose numerical end is that
-batched *prefill* is still unexercised, because the engine prefills one image-bearing request
-per step (§5.5.1).**
+images and video, the 0.8B single or concurrent, the 35B single-sequence by design. There is no
+known correctness gap left.** Three things that read as gaps are design constraints, each now
+named where someone will trip over it: the 35B's batch-1 decode (a 51× MoE gemv specialisation,
+§5.5.2), batched prefill (an RNN state cannot run a forward across a sequence boundary, §5.5.1),
+and prefix caching for VL requests (images never enter the radix tree, §5.2). The only open item
+is a video container decoder, which is a dependency decision (§5.6).
 
 ---
 
@@ -118,7 +123,7 @@ against HF went 8.09e-3 → **2.43e-4**; no generated token changed, and every g
 | Prefix caching *for* VL requests | ❌ by design — a VL turn reuses nothing and re-prefills the image (2.1 s on the 35B). Text prompts on a VL build **do** cache now (§5.5) |
 | **Concurrent serving, 0.8B** | ✅ `_build_decode_position_ids` wedged the engine at batch > 1 (§5.5); fixed, rebuilt, and now **numerically gated at a verified decode batch of 3** (§5.5.1) |
 | **Concurrent serving, 35B** | ❌ **impossible by design, not broken** — `batch_decode` is pinned to a literal batch of 1 for a 51× MoE gemv win (§5.5.2). Serve at `max_num_sequence=1` |
-| Numerical parity at batch > 1 | ✅ 0.8B: 182/184 teacher-forced and 5/5 trajectories byte-identical to batch 1 (§5.5.1). ⚠ batched **prefill** is still unexercised — the engine prefills one image-bearing request per step |
+| Numerical parity at batch > 1 | ✅ 0.8B: 182/184 teacher-forced and 5/5 trajectories byte-identical to batch 1 (§5.5.1). Batched **prefill** is capped at one sequence by the RNN state and cannot be exercised at all — by design, not omission |
 | `mlc_llm serve` over HTTP | ✅ one image, two images in one message, and concurrent different images (§5.4 gate 7); the 35B verified on the rebuilt lib at `max_num_sequence=1` |
 | Video — mRoPE positions | ✅ **exact vs HF**, 13 layouts + 6 inertness cases, no GPU (§5.6). Contract: one `[1, h, w]` row per **temporal patch** (frame pair); Qwen3.5 splits per patch rather than using Qwen2.5's `[T, h, w]` |
 | Video — preprocessing | ✅ **`preprocess_video`, exact vs HF's `Qwen3VLVideoProcessor`** — 23 cases, no GPU (§5.6). Own volume-based resize rule and own pixel budget (25165824 / 4096) |
@@ -299,9 +304,9 @@ ranking is not.
 
 | # | | why here |
 |---|---|---|
-| 1 | **Batched *prefill*, numerically** ⬅ **START HERE** | video is **done**: positions, preprocessing, prompt, the `video_url` surface, end-to-end, and 29/29 token parity (§5.6). The remaining correctness gap is the one from §5.5.1 — the engine prefills one image-bearing request per step, so the batched prefill path has never been exercised |
-| 2 | **A video container decoder** | `pip install av` into `_load_video_frames`'s single extension point, if mp4 input is wanted. Purely a dependency decision |
-| 3 | §5.7 perf | additive, off the correctness path. Note §5.5.1's finding that concurrent VL ttft is additive — the tower does not overlap across requests |
+| 1 | **A video container decoder** ⬅ **START HERE**, if mp4 input is wanted | `pip install av` into `_load_video_frames`'s single extension point. Purely a dependency decision; GIF/WebP/APNG and frame lists already work. **There is no known correctness gap left** — see the struck rows |
+| 2 | §5.7 perf | off the correctness path. §5.5.1's finding is the lever: concurrent VL ttft is additive, because prefill is one sequence per step and the tower does not overlap across requests |
+| — | ~~Batched *prefill*, numerically~~ | ✅ closed as **impossible by construction** — an RNN state caps the prefill batch at one sequence (§5.5.1). Not measured because it cannot happen, not because nobody looked |
 | — | ~~Recompile the 35B VL~~ | ✅ done — `lib_vl_batchfix.so`. It does **not** enable concurrency; the 35B is batch-1 by design (§5.5.2) |
 | — | ~~A numerical gate at batch > 1~~ | ✅ done — §5.5.1. §5.4's batch-dependent answer did not reproduce and remains unexplained rather than attributed |
 
@@ -627,14 +632,31 @@ size. **It is not explained.** The honest status is "observed twice, never repro
 demand" — not "fp16 reduction order," which was a hypothesis that the measurements above do not
 support.
 
-**What is still not covered.** Gate B's batched arm does *not* achieve batched prefill: measured
-per-request ttft in a group of 3 is mean 0.591 s with spread 0.573 s, and the fully-serialized
-signature for N=3 is spread == mean. The engine prefills **one image-bearing request per engine
-step**, so concurrent VL ttft is additive — a perf fact worth knowing on its own (§3 already had
-the tower at ~60% of a position, and it does not overlap across requests either). The batched
-*prefill* path therefore remains numerically unexercised; the step count cannot show this
-(3 steps per group is what both readings predict) and neither can wall clock (the tower swamps
-it), which is why ttft is the instrument.
+**Batched prefill is not covered, and cannot be — it is capped by design.** Gate B's batched arm
+measures per-request ttft in a group of 3 at mean 0.591 s, spread 0.573 s, and the
+fully-serialized signature for N=3 is spread == mean. The engine prefills **one request per
+engine step**, and the reason is in
+[batch_prefill_base.cc:243](cpp/serve/engine_actions/batch_prefill_base.cc#L243):
+
+```cpp
+bool rnn_state_present = kv_state_kind_ == kRNNState || kv_state_kind_ == kHybrid;
+if (rnn_state_present && num_prefill_inputs > 1) { prefill_inputs.resize(1); ... }
+```
+
+`batch_prefill` takes the batch concatenated into a single `(1, total_len, h)` row, so the GDN
+recurrence and the causal conv would run straight across the sequence boundary. **One sequence
+per prefill forward is the semantics of a recurrent layer, not a missing optimisation**, and
+Qwen3.5 is hybrid on both sizes — the 35B registers `kv_state_kind: 'hybrid'` and the 0.8B
+allocates 7155 MB of RNN state. So this is the *third* thing in this document that turned out to
+be a design constraint rather than a gap, alongside the 35B's batch-1 decode (§5.5.2) and B4's
+prefix cache (§5.2).
+
+Two consequences worth carrying: concurrent VL **ttft is additive** — §3 already had the tower at
+~60% of a position, and it does not overlap across requests either — and batched *decode* is
+where all the throughput is, which is exactly what gate D exercises. The ttft measurement is kept
+because it is what established the cap, and because it would notice if the cap were ever lifted.
+Neither the step count (3 per group is what both readings predict) nor wall clock (the tower
+swamps it) can show this, which is why ttft is the instrument.
 
 ### 5.5.2 The 35B is batch-1 by design — the rebuild could not have fixed concurrency
 
