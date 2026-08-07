@@ -132,7 +132,14 @@ def main() -> int:
     # All four tensors are stored fp16 → ULP-level diffs vs HF fp32 reference.
     # ULP at magnitude 1 is ~1e-3, at magnitude 2 is ~2e-3. Tolerance bands are
     # set just above ULP. The means should be ≤ 1e-4 (most elements agree).
-    ok &= _diff("pixel_values", out.pixel_values, hf_pixel_values, tol=1e-2)
+    # 1e-3, not the 1e-2 this used to allow. At 1e-2 it passed at max 8.09e-3 — and
+    # 2/255 = 7.8e-3 is one uint8 quantisation level, which is what a *resampler*
+    # mismatch looks like, not fp16 rounding. It was one: we called torchvision v1's
+    # `resize` while HF binds v2, and the two disagree on uint8 by up to 20 levels. The
+    # cat fixture happened to disagree by about one, so the band absorbed it and the
+    # video path is where it finally showed (1.6e-1). Against v2 this reads 2.4e-4, so
+    # the band now sits above the fp16 floor instead of above a bug.
+    ok &= _diff("pixel_values", out.pixel_values, hf_pixel_values, tol=1e-3)
     ok &= _diff("pos_embeds",   out.pos_embeds,   hf_pos_embeds,    tol=5e-3)
     ok &= _diff("rotary_cos",   out.rotary_cos,   hf_cos,           tol=2e-3)
     ok &= _diff("rotary_sin",   out.rotary_sin,   hf_sin,           tol=2e-3)

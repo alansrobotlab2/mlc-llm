@@ -68,12 +68,18 @@ control, and teacher-forced agreement is unchanged at 182/184. §5.4's suspected
 "deterministic in batch size" flip **did not reproduce** — 30/30 concurrent answers matched
 their batch-1 baselines. What that leaves open is written down in §5.5.1 rather than closed.
 
-**3. Video's mRoPE half is now done too** (§5.6) — and that section's previous wording pointed
-the wrong way, so read it before touching `preprocess_image`. Qwen3.5 splits video into one
-`t == 1` block **per frame** with timestamps between them; it does not use Qwen2.5-VL's
+**3. Video: positions and preprocessing are both done and gated against HF** (§5.6), and that
+section's previous wording pointed the wrong way. Qwen3.5 splits a clip into one `t == 1` block
+**per temporal patch** (a frame *pair*) with a timestamp before each; it does not use Qwen2.5-VL's
 `[T, h, w]` + `second_per_grid_ts` convention, which is what `mrope.py`'s temporal branch
-implements and which is dead code for this family. Under the per-frame contract our positions
-already match HF exactly. What remains is preprocessing → pixel budget → prompt → frame decoding.
+implements and which is dead code for this family. Video also has its own volume-based resize
+rule and its own pixel budget. Both now match HF exactly, on the host, with no GPU and no video
+file. **What remains: the prompt, then frame decoding, then an end-to-end gate** — nothing has
+yet put a video through the tower or the LM.
+
+That work also turned up a live bug in the shipped **image** path: we were calling torchvision
+v1's `resize` where HF binds v2, which are different resamplers (trap 23). Image `pixel_values`
+against HF went 8.09e-3 → **2.43e-4**; no generated token changed, and every gate still passes.
 
 ### Which artifacts are current
 
@@ -111,8 +117,9 @@ already match HF exactly. What remains is preprocessing → pixel budget → pro
 | **Concurrent serving, 35B** | ❌ **impossible by design, not broken** — `batch_decode` is pinned to a literal batch of 1 for a 51× MoE gemv win (§5.5.2). Serve at `max_num_sequence=1` |
 | Numerical parity at batch > 1 | ✅ 0.8B: 182/184 teacher-forced and 5/5 trajectories byte-identical to batch 1 (§5.5.1). ⚠ batched **prefill** is still unexercised — the engine prefills one image-bearing request per step |
 | `mlc_llm serve` over HTTP | ✅ one image, two images in one message, and concurrent different images (§5.4 gate 7); the 35B verified on the rebuilt lib at `max_num_sequence=1` |
-| Video — mRoPE positions | ✅ **exact vs HF**, 13 layouts + 6 inertness cases, no GPU (§5.6). Contract: one `[1, h, w]` row per frame; Qwen3.5 splits per frame rather than using Qwen2.5's `[T, h, w]` |
-| Video — preprocessing, prompt, decoding | ❌ not started (§5.6, in that order) |
+| Video — mRoPE positions | ✅ **exact vs HF**, 13 layouts + 6 inertness cases, no GPU (§5.6). Contract: one `[1, h, w]` row per **temporal patch** (frame pair); Qwen3.5 splits per patch rather than using Qwen2.5's `[T, h, w]` |
+| Video — preprocessing | ✅ **`preprocess_video`, exact vs HF's `Qwen3VLVideoProcessor`** — 23 cases, no GPU (§5.6). Own volume-based resize rule and own pixel budget (25165824 / 4096) |
+| Video — prompt, frame decoding, e2e gate | ❌ not started (§5.6, in that order) |
 
 ### Reproduce the build
 
@@ -184,8 +191,10 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_po
   tests/multimodal/test_mrope_payload_marker_check.py \
   tests/python/conversation_template/test_qwen3_5_vl_template.py -q
 
-# VIDEO mRoPE vs HF's own get_rope_index, bound to a stub  (§5.6; no GPU, no weights, ~9 s)
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_video_vs_hf.py -q
+# VIDEO: positions vs HF's get_rope_index, and preprocessing vs HF's video processor
+#        (§5.6; no GPU, no weights, no video file — synthetic frames, ~18 s for both)
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_video_vs_hf.py \
+  tests/multimodal/test_video_preproc_parity.py -q
 
 # ⚠ tests/multimodal/test_vit_parity_diag.py errors at COLLECTION — it loads a
 # `reference_outputs_vl.pt` that no longer exists (the current cache is `_vl5`). Pre-existing
@@ -272,7 +281,7 @@ ranking is not.
 
 | # | | why here |
 |---|---|---|
-| 1 | **§5.6 video — preprocessing** ⬅ **START HERE** | the mRoPE half is **done and gated** (§5.6). What is left is per-frame preprocessing against HF's video processor, then the config-driven pixel budget, then the prompt, then frame decoding. Read §5.6 before touching `grid_t`: Qwen3.5 wants `t == 1` per frame, so "generalise to T > 1" is the wrong direction |
+| 1 | **§5.6 video — the prompt** ⬅ **START HERE** | positions and preprocessing are both **done and gated against HF** (§5.6). What is left: timestamps + one `<vision_start>` per **temporal patch** out of the chat template, and `compute_mrope_payload` emitting one `[1, h, w]` row per patch. Read §5.6 first — the unit is the frame *pair*, and a clip is `ceil(F/2)` blocks, not `F` |
 | 2 | **Batched *prefill*, numerically** | gate D covers batched decode; the engine prefills one image-bearing request per step, so the batched prefill path has never been exercised at all (§5.5.1). Needs either a text-only arm or admission changed to co-locate image prefills |
 | 3 | §5.7 perf | additive, off the correctness path. Note §5.5.1's finding that concurrent VL ttft is additive — the tower does not overlap across requests |
 | — | ~~Recompile the 35B VL~~ | ✅ done — `lib_vl_batchfix.so`. It does **not** enable concurrency; the 35B is batch-1 by design (§5.5.2) |
@@ -682,23 +691,53 @@ HF's real method to a stub — it touches only `config.vision_config.spatial_mer
     `IndexError: index 1 is out of bounds` — the first mistake anyone wiring video will make,
     since `[[T, h, w]]` is exactly what HF's video processor emits.
 
-**What actually remains for video**, in order:
+**The unit is the temporal patch, not the frame.** `grid_t = ceil(num_frames / temporal_patch_size)`
+(2 frames per patch), and `Qwen3VLProcessor.replace_video_token` loops `video_grid_thw[0]` — so a
+4-frame clip opens **2** blocks, each carrying `(grid_h · grid_w) / merge²` tokens, each preceded
+by a timestamp averaged over the pair. Building one block per raw frame is wrong by exactly
+`temporal_patch_size`, which is why this is stated twice.
 
-1. **Preprocessing.** `preprocess_image` hardcodes `grid_t = 1` and fakes the temporal axis by
-   stacking the image `temporal_patch_size` times
-   ([qwen3_5_vl_image.py:127](python/mlc_llm/model/qwen3_5_vl/qwen3_5_vl_image.py#L127)). Note the
-   target is **not** `T > 1` per block — Qwen3.5 wants `t == 1` blocks — so what is needed is
-   per-frame preprocessing plus the pairing that `temporal_patch_size = 2` implies, validated
-   against HF's `Qwen3VLVideoProcessor`.
-2. **The pixel budget.** `video_preprocessor_config.json` carries `longest_edge` **25165824** and
-   `shortest_edge` **4096** against the image path's 16777216 — so `smart_resize`'s constants must
-   become config-driven, the same class of bug as trap 14 (which cost 8.7× of a 4K image's grid).
-   Confirmed present in all three local snapshots.
-3. **The prompt.** Timestamp text and a `<vision_start>` per frame must come out of the chat
-   template, and `compute_mrope_payload` must emit one grid row per frame. Today it handles
-   `ImageData` only and would need a `VideoData` or a frame-list form.
-4. **Frame decoding** — a new dependency (PyAV/decord) and Qwen's non-standard `video_url`
-   content part. This is the only part that adds a dependency, and it is last.
+#### Preprocessing — ✅ **done** (`preprocess_video`)
+
+`smart_resize_video` + `preprocess_video` in
+[qwen3_5_vl_image.py](python/mlc_llm/model/qwen3_5_vl/qwen3_5_vl_image.py), gated by
+`tests/multimodal/test_video_preproc_parity.py` (23 cases, no GPU, ~9 s) against HF's real
+`Qwen3VLVideoProcessor` loaded from the snapshot and driven with synthetic frames
+(`do_sample_frames=False`, so no decoder is needed). `pixel_values` and `video_grid_thw` match
+across 7 shapes; `smart_resize_video` matches HF's integer output exactly.
+
+Video's resize is a different **rule**, not the image rule with different constants:
+
+* the budget is spent on the **volume** `t_bar · h_bar · w_bar` with
+  `t_bar = ceil(F / temporal_factor)`, so frame count shrinks each frame — a still that survives
+  at full size alone will not inside a clip. Asserted directly, since it is the property that
+  distinguishes the two rules;
+* the over-budget branch floors and the under-budget branch ceils, where the image rule truncates
+  and adds one;
+* a side below `factor` **raises** instead of being clamped up to it;
+* the budget lives in `video_preprocessor_config.json` — `longest_edge` **25165824**,
+  `shortest_edge` **4096** — against the image path's 16777216 / 65536. That closes remaining
+  item 2; it is now a named constant pair rather than the Qwen2-VL default (trap 14's failure mode).
+
+`_fast_pos_embed_interpolate` and `_rot_pos_emb` already tiled over `grid_t`, so video needed
+nothing new from them — asserted rather than assumed, since a later change making either depend
+on the temporal index would silently give each frame pair different position information.
+
+⚠ This work also found a **live bug in the image path** — see trap 23. The image `pixel_values`
+diff against HF went from 8.09e-3 to **2.43e-4** as a result, and the gate's tolerance was 1e-2,
+so it had been passing over it.
+
+**What remains for video**, in order:
+
+1. **The prompt.** Timestamp text and a `<vision_start>` per **temporal patch** must come out of
+   the chat template, and `compute_mrope_payload` must emit one `[1, h, w]` grid row per patch.
+   Today it handles `ImageData` only and would need a `VideoData` or frame-list form. Timestamps
+   are averaged within each patch — `(t[i] + t[i+1]) / 2` — and rendered `f"<{t:.1f} seconds>"`.
+2. **Frame decoding** — a new dependency (PyAV/decord) and Qwen's non-standard `video_url` content
+   part, plus HF's `sample_frames` (fps=2, bounded by `min_frames=4` / `max_frames=768`), which
+   needs container metadata. The only part that adds a dependency, and it is last.
+3. **An end-to-end gate.** Nothing has yet run a video through the tower or the LM; every video
+   result so far is preprocessing and positions, both against HF on the host.
 
 Budget: a 2520-patch image already costs ~979 ms of tower, and frames do not batch across
 requests (§5.5.1), so an 8-frame clip is ~8 s of prefill on the 35B before any text is generated.
@@ -813,7 +852,19 @@ requests (§5.5.1), so an 8-frame clip is ~8 s of prefill on the 35B before any 
     vision tower is ~60% of the cost and never batches. Per-request `ttft_s` from the usage chunk
     is the instrument that works: admitted together, co-resident requests finish prefill together
     (spread → 0) and serialized ones stagger (spread → mean × 2(N-1)/(N+1)).
-23. **The B3 scaffolding's assistant prefix was one newline short of HF's.** Its hand-written
+23. **torchvision `transforms.v2` and `transforms.functional` are different resamplers, and
+    HF binds v2.** Both expose `resize` with the same signature and the same
+    `BICUBIC` / `antialias=True` arguments; on uint8 they disagree by up to **20 levels out of
+    255**. `image_processing_utils_fast` and `video_processing_utils` both do
+    `from torchvision.transforms.v2 import functional as tvF`, so calling v1 is not "the same
+    call" — it is a different algorithm. Our preprocessing used v1. It went unnoticed because
+    the *image* gate's tolerance was 1e-2 while the cat fixture's worst disagreement was about
+    one quantisation level (2/255 = 7.8e-3): passing, but on the wrong side of the band for the
+    wrong reason. Video is where it surfaced — 1.6e-1, sixteen times the bar. Switching to v2
+    made both exact (image `pixel_values` 8.09e-3 → **2.43e-4**), and the image tolerance is now
+    1e-3 so a regression cannot hide there again. **When matching an HF processor, check which
+    torchvision namespace it imported before assuming your call is equivalent.**
+24. **The B3 scaffolding's assistant prefix was one newline short of HF's.** Its hand-written
     `<think>\n\n</think>\n` omits the trailing separator that HF's jinja emits, so the shipped
     template is *more* faithful than the string it replaced — and the 0.8B's greedy answer changes
     ("A cat" → "A snowshoe hare") on that one token. Compare prompts against
@@ -839,7 +890,12 @@ stale claims in its own docs that B4 had invalidated (it asserted the radix cach
 but the first teacher-forced request; images never enter the radix tree, so each re-prefills) ·
 `python/mlc_llm/op/mrope.py` (documents the Qwen2.5-vs-Qwen3.5 video conventions; running out of
 grid rows now names them instead of raising `IndexError`) ·
-**new** `tests/multimodal/test_mrope_video_vs_hf.py` (video positions vs HF's own method).
+`python/mlc_llm/model/qwen3_5_vl/qwen3_5_vl_image.py` (`smart_resize_video`, `preprocess_video`,
+the video pixel budget; `_normalize_frames` / `_patchify` factored out of `preprocess_image` so
+one copy of the patch layout serves both — **and switched to torchvision v2, trap 23**) ·
+`tests/multimodal/test_preproc_parity.py` (pixel tolerance 1e-2 → 1e-3, which the v2 fix earns) ·
+**new** `tests/multimodal/test_mrope_video_vs_hf.py` (video positions vs HF's own method) ·
+**new** `tests/multimodal/test_video_preproc_parity.py` (video preprocessing vs HF's processor).
 
 **Changed (earlier):**
 `python/mlc_llm/model/qwen3_5_moe/{qwen3_5_moe_model,qwen3_5_moe_loader}.py` (position_ids thread;

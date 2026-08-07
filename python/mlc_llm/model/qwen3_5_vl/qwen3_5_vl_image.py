@@ -38,6 +38,14 @@ QWEN_IMAGE_STD = np.array([0.5, 0.5, 0.5], dtype=np.float32)
 QWEN3_VL_MIN_PIXELS = 65536
 QWEN3_VL_MAX_PIXELS = 16777216
 
+# Video has its **own** budget, in ``video_preprocessor_config.json`` rather than
+# ``preprocessor_config.json``, and it is not the image one: the ceiling is 1.5x higher and
+# the floor 16x lower. It is also spent on a *volume* — ``t_bar * h_bar * w_bar``, with
+# ``t_bar`` the frame count padded up to ``temporal_patch_size`` — so the same frame that
+# fits alone shrinks once there are more of them. Present in all three local snapshots.
+QWEN3_VL_VIDEO_MIN_PIXELS = 4096
+QWEN3_VL_VIDEO_MAX_PIXELS = 25165824
+
 
 @dataclasses.dataclass
 class Qwen3VLPreprocOutput:
@@ -53,9 +61,26 @@ class Qwen3VLPreprocOutput:
     def num_patches(self) -> int:
         return self.pixel_values.shape[0]
 
+    @property
+    def grid_thw(self) -> Tuple[int, int, int]:  # noqa: UP006
+        """Modality-neutral alias. Video fills the same field, and ``grid_t`` is then the
+        number of temporal patches rather than 1."""
+        return self.image_grid_thw
+
     def num_image_tokens(self, spatial_merge_size: int) -> int:
         """Number of post-merger LM tokens this image contributes."""
         return self.num_patches // (spatial_merge_size ** 2)
+
+    def tokens_per_block(self, spatial_merge_size: int) -> int:
+        """LM tokens in ONE vision block.
+
+        For an image that is the whole thing. For a video it is per *temporal patch*:
+        Qwen3.5 opens a fresh ``<|vision_start|>`` for each of the ``grid_t`` steps, so a
+        clip contributes this many tokens ``grid_t`` times, not once — see
+        `Qwen3VLProcessor.replace_video_token`, which loops ``video_grid_thw[0]``.
+        """
+        _grid_t, grid_h, grid_w = self.image_grid_thw
+        return (grid_h * grid_w) // (spatial_merge_size ** 2)
 
 
 def smart_resize(
@@ -82,6 +107,202 @@ def smart_resize(
         h_bar = int(height * beta // factor + 1) * factor
         w_bar = int(width * beta // factor + 1) * factor
     return h_bar, w_bar
+
+
+def smart_resize_video(
+    num_frames: int,
+    height: int,
+    width: int,
+    temporal_factor: int = 2,
+    factor: int = 32,
+    min_pixels: int = QWEN3_VL_VIDEO_MIN_PIXELS,
+    max_pixels: int = QWEN3_VL_VIDEO_MAX_PIXELS,
+) -> Tuple[int, int]:  # noqa: UP006
+    """Video's resize rule. Mirrors ``qwen3_vl.video_processing_qwen3_vl.smart_resize``.
+
+    Deliberately a separate function rather than a flag on `smart_resize`, because it is a
+    different rule and not merely different constants:
+
+    * the budget is spent on the **volume** ``t_bar * h_bar * w_bar``, where
+      ``t_bar = ceil(num_frames / temporal_factor) * temporal_factor`` — so frame count
+      shrinks each frame, and a still that survives at full size alone will not in a clip;
+    * the over-budget branch uses ``floor`` and the under-budget branch ``ceil``, where the
+      image rule uses truncation and a ``+ 1``. Same intent, different edges;
+    * a side smaller than ``factor`` raises here instead of being clamped up to it.
+
+    ``round`` is Python's banker's rounding, matching HF — ``round(48 / 32) == 2``, not 1.
+    """
+    if height < factor or width < factor:
+        raise ValueError(f"height:{height} or width:{width} must be larger than factor:{factor}")
+    if max(height, width) / min(height, width) > 200:
+        raise ValueError(
+            "absolute aspect ratio must be smaller than 200, got "
+            f"{max(height, width) / min(height, width)}"
+        )
+    h_bar = round(height / factor) * factor
+    w_bar = round(width / factor) * factor
+    t_bar = -(-num_frames // temporal_factor) * temporal_factor
+
+    if t_bar * h_bar * w_bar > max_pixels:
+        beta = ((num_frames * height * width) / max_pixels) ** 0.5
+        h_bar = max(factor, int(np.floor(height / beta / factor)) * factor)
+        w_bar = max(factor, int(np.floor(width / beta / factor)) * factor)
+    elif t_bar * h_bar * w_bar < min_pixels:
+        beta = (min_pixels / (num_frames * height * width)) ** 0.5
+        h_bar = int(np.ceil(height * beta / factor)) * factor
+        w_bar = int(np.ceil(width * beta / factor)) * factor
+    return int(h_bar), int(w_bar)
+
+
+def _normalize_frames(frames_u8: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Resize ``(F, H, W, 3)`` uint8 to ``(F, 3, height, width)`` fp32, normalized.
+
+    Match HF's ``Qwen2VLImageProcessorFast`` / ``BaseVideoProcessor``: BICUBIC with
+    ``antialias=True``. ``PIL.Image.resize(BICUBIC)`` does **not** antialias on downscale
+    and lands ~0.3 max-abs off post-normalize on the cat fixture.
+
+    **It must be `torchvision.transforms.v2`, not v1.** Both expose `resize` with the same
+    signature and they disagree on uint8 — up to 20 levels out of 255 on noisy frames —
+    and `image_processing_utils_fast` / `video_processing_utils` both bind v2, so v1 is
+    simply a different resampler. This cost real confusion: with v1 the video parity check
+    was off by 1.6e-1 while the *image* one still passed, because the cat fixture's worst
+    disagreement is about one quantisation level (2/255 = 7.8e-3) and the image tolerance
+    is 1e-2. Against v2 both are exact.
+    """
+    import torch as _torch
+
+    try:
+        import torchvision.transforms.v2.functional as _tvF
+    except ImportError:  # pragma: no cover - torchvision < 0.16
+        import torchvision.transforms.functional as _tvF  # v1 resamples differently; see above
+
+    chw = np.transpose(frames_u8, (0, 3, 1, 2))  # (F, 3, H, W)
+    tensor = _torch.from_numpy(np.ascontiguousarray(chw))
+    tensor = _tvF.resize(
+        tensor, [height, width], interpolation=_tvF.InterpolationMode.BICUBIC, antialias=True
+    ).to(_torch.float32)
+    out = tensor.numpy() / 255.0
+    return (out - QWEN_IMAGE_MEAN.reshape(1, 3, 1, 1)) / QWEN_IMAGE_STD.reshape(1, 3, 1, 1)
+
+
+def _patchify(
+    frames: np.ndarray,
+    grid_t: int,
+    grid_h: int,
+    grid_w: int,
+    temporal_patch_size: int,
+    patch_size: int,
+    spatial_merge_size: int,
+) -> np.ndarray:
+    """``(grid_t * tps, 3, h, w)`` normalized frames -> ``(N, 3*tps*p*p)`` fp16 patches.
+
+    Shared by the image and video paths because the layout is identical and getting it
+    wrong is silent. The ``(C, tps)`` order is the part that bites: HF puts channel
+    **before** temporal patch in the innermost tuple, so each flattened patch reads
+    ``(C, tps, p, p)`` and the conv3d weight — loaded as ``(embed, C, tps, p, p)`` — walks
+    it in the right order. Reversing the two gives a 0.3 max-abs deviation against HF that
+    still produces fluent-looking text.
+    """
+    patches = frames.reshape(
+        grid_t,
+        temporal_patch_size,
+        3,
+        grid_h // spatial_merge_size,
+        spatial_merge_size,
+        patch_size,
+        grid_w // spatial_merge_size,
+        spatial_merge_size,
+        patch_size,
+    )
+    # source axes: (grid_t=0, tps=1, C=2, gh/m=3, m_h=4, p_h=5, gw/m=6, m_w=7, p_w=8)
+    patches = np.transpose(patches, (0, 3, 6, 4, 7, 2, 1, 5, 8))
+    n = grid_t * grid_h * grid_w
+    return patches.reshape(n, 3 * temporal_patch_size * patch_size * patch_size).astype(np.float16)
+
+
+def preprocess_video(
+    frames: np.ndarray,
+    patch_size: int = 16,
+    temporal_patch_size: int = 2,
+    spatial_merge_size: int = 2,
+    vision_hidden_size: int = 768,
+    vision_num_heads: int = 12,
+    num_position_embeddings: int = 2304,
+    pos_embed_weight: np.ndarray = None,
+    rope_theta: float = 10000.0,
+    min_pixels: int = QWEN3_VL_VIDEO_MIN_PIXELS,
+    max_pixels: int = QWEN3_VL_VIDEO_MAX_PIXELS,
+) -> Qwen3VLPreprocOutput:
+    """Preprocess already-decoded video frames. Mirrors ``Qwen3VLVideoProcessor``.
+
+    Args:
+        frames: ``(F, H, W, 3)`` uint8, **already sampled**. HF samples to ``fps=2`` bounded
+            by ``[min_frames=4, max_frames=768]`` inside `sample_frames`, which needs
+            container metadata; that belongs with frame decoding, not here.
+
+    Returns a `Qwen3VLPreprocOutput` whose ``grid_thw`` is ``(grid_t, grid_h, grid_w)`` with
+    ``grid_t = ceil(F / temporal_patch_size)``. **That ``grid_t`` is the number of vision
+    blocks the prompt must open**, each carrying `tokens_per_block` tokens — not one block
+    for the clip, and not one per raw frame.
+
+    Frames are padded to a multiple of ``temporal_patch_size`` by repeating the **last**
+    frame, exactly as HF does.
+    """
+    frames = np.asarray(frames)
+    if frames.ndim != 4 or frames.shape[3] != 3:
+        raise ValueError(f"expected (F, H, W, 3) RGB frames, got {frames.shape}")
+    if frames.shape[0] == 0:
+        raise ValueError("a video needs at least one frame")
+
+    num_frames, h0, w0 = frames.shape[:3]
+    factor = patch_size * spatial_merge_size
+    height, width = smart_resize_video(
+        num_frames,
+        h0,
+        w0,
+        temporal_factor=temporal_patch_size,
+        factor=factor,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+    )
+
+    normalized = _normalize_frames(frames, height, width)  # (F, 3, h, w)
+
+    # Pad to a whole number of temporal patches by repeating the last frame — HF's
+    # `patches[:, -1:].expand(...)`, not zero-padding and not dropping the tail.
+    remainder = (-num_frames) % temporal_patch_size
+    if remainder:
+        normalized = np.concatenate(
+            [normalized, np.repeat(normalized[-1:], remainder, axis=0)], axis=0
+        )
+
+    grid_t = normalized.shape[0] // temporal_patch_size
+    grid_h, grid_w = height // patch_size, width // patch_size
+
+    pixel_values = _patchify(
+        normalized, grid_t, grid_h, grid_w, temporal_patch_size, patch_size, spatial_merge_size
+    )
+    # Both of these already tile over grid_t, so video needs nothing new from them.
+    pos_embeds = _fast_pos_embed_interpolate(
+        grid_thw=(grid_t, grid_h, grid_w),
+        spatial_merge_size=spatial_merge_size,
+        pos_embed_weight=pos_embed_weight,
+        num_position_embeddings=num_position_embeddings,
+    )
+    rotary_cos, rotary_sin = _rot_pos_emb(
+        grid_thw=(grid_t, grid_h, grid_w),
+        spatial_merge_size=spatial_merge_size,
+        vision_hidden_size=vision_hidden_size,
+        vision_num_heads=vision_num_heads,
+        rope_theta=rope_theta,
+    )
+    return Qwen3VLPreprocOutput(
+        pixel_values=pixel_values,
+        pos_embeds=pos_embeds.astype(np.float16),
+        rotary_cos=rotary_cos.astype(np.float16),
+        rotary_sin=rotary_sin.astype(np.float16),
+        image_grid_thw=(grid_t, grid_h, grid_w),
+    )
 
 
 def preprocess_image(
@@ -117,55 +338,16 @@ def preprocess_image(
     factor = patch_size * spatial_merge_size  # 32 for 0.8B
     h, w = smart_resize(h0, w0, factor, min_pixels=min_pixels, max_pixels=max_pixels)
 
-    # Match HF Qwen2VLImageProcessorFast: torchvision BICUBIC + antialias=True
-    # on a (3, H, W) uint8 tensor. PIL.Image.resize(BICUBIC) does NOT antialias
-    # on downscale and produces ~0.3 max-abs deviation post-normalize on the cat
-    # fixture; torchvision matches HF bit-exactly.
-    import torch as _torch
-    import torchvision.transforms.functional as _tvF
-
-    img_u8 = np.transpose(rgb_image, (2, 0, 1))  # (3, h0, w0) uint8
-    img_t = _torch.from_numpy(np.ascontiguousarray(img_u8))
-    img_t = _tvF.resize(
-        img_t, [h, w],
-        interpolation=_tvF.InterpolationMode.BICUBIC,
-        antialias=True,
-    ).to(_torch.float32)
-    img = img_t.numpy() / 255.0  # (3, h, w) fp32
-    # normalize per-channel
-    mean_chw = QWEN_IMAGE_MEAN.reshape(3, 1, 1)
-    std_chw = QWEN_IMAGE_STD.reshape(3, 1, 1)
-    img = (img - mean_chw) / std_chw  # (3, h, w)
-
-    # Single image → temporal_patch_size copies stacked
+    # (1, h0, w0, 3) so the frame path handles the resize + normalize; the image is then a
+    # one-frame clip repeated to fill the temporal patch, which is what HF does too.
+    img = _normalize_frames(rgb_image[None, ...], h, w)[0]  # (3, h, w)
     img_t = np.stack([img] * temporal_patch_size, axis=0)  # (T, 3, h, w)
     grid_t = 1
     grid_h = h // patch_size
     grid_w = w // patch_size
 
-    # Reshape + permute to match HF Qwen2VLImageProcessorFast flatten:
-    # (grid_t, tps, C, gh/m, m, p, gw/m, m, p) → (grid_t, gh/m, gw/m, m, m, C, tps, p, p)
-    # The (C, tps) order matters: HF places channel BEFORE temporal_patch in the
-    # innermost tuple, so each flattened patch is laid out (C, tps, p, p) and
-    # the conv3d weight (loaded as (embed, C, tps, p, p)) reads the elements
-    # in the correct order. Reversing this gives a 0.3 max-abs deviation in
-    # pixel_values vs HF.
-    patches = img_t.reshape(
-        grid_t,
-        temporal_patch_size,
-        3,
-        grid_h // spatial_merge_size,
-        spatial_merge_size,
-        patch_size,
-        grid_w // spatial_merge_size,
-        spatial_merge_size,
-        patch_size,
-    )
-    # source axes: (grid_t=0, tps=1, C=2, gh/m=3, m_h=4, p_h=5, gw/m=6, m_w=7, p_w=8)
-    patches = np.transpose(patches, (0, 3, 6, 4, 7, 2, 1, 5, 8))
-    n = grid_t * grid_h * grid_w
-    pixel_values = patches.reshape(n, 3 * temporal_patch_size * patch_size * patch_size).astype(
-        np.float16
+    pixel_values = _patchify(
+        img_t, grid_t, grid_h, grid_w, temporal_patch_size, patch_size, spatial_merge_size
     )
 
     # ── pos_embed bilinear interpolation ───────────────────────────────────

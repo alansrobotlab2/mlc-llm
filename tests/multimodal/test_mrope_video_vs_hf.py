@@ -7,16 +7,21 @@ convention for video at all.
 
   * Qwen2.5-VL: one vision block per clip carrying `[T, h, w]`, T row scaled by
     `second_per_grid_ts * tokens_per_second`.
-  * Qwen3.5: a timestamp and a fresh `<|vision_start|>` per **frame**, so every block is
-    `t == 1`. HF splits `video_grid_thw` itself — `repeat_interleave(..., grid[:, 0])`
+  * Qwen3.5: a timestamp and a fresh `<|vision_start|>` per **temporal patch**, so every
+    block is `t == 1`. HF splits `video_grid_thw` itself — `repeat_interleave(..., grid[:, 0])`
     then `[:, 0] = 1` — and there is no `second_per_grid_ts` in its signature at all.
 
+A temporal patch is `temporal_patch_size` raw frames (2 here). The processor returns
+`grid_t = ceil(num_frames / 2)`, and `Qwen3VLProcessor.replace_video_token` opens one block
+per `grid_t` — **not** per raw frame, so a 4-frame clip is 2 blocks.
+`tests/multimodal/test_video_preproc_parity.py` pins that. One "step" below is one block.
+
 So Qwen3.5 video needs no new temporal math. What it needs is the caller emitting one
-`[1, h, w]` row per frame with timestamps interleaved, and under exactly that contract
+`[1, h, w]` row per temporal patch with timestamps interleaved, and under that contract
 `get_mrope_position_ids` already matches HF element for element. These tests pin that
 contract down so a later change cannot quietly regress it, and pin the two facts a
 reader would otherwise have to rediscover: that the Qwen2.5 temporal knobs are inert
-here, and that handing HF-shaped `[[T, h, w]]` video in is a diagnosable error rather
+here, and that handing HF-shaped `[[grid_t, h, w]]` video in is a diagnosable error rather
 than a silent wrong answer.
 
 The oracle is HF's real method, bound to a stub. `get_rope_index` touches only
@@ -111,18 +116,19 @@ def _build(items, ids):
     """Render a prompt in Qwen3.5's own encoding.
 
     Returns `(input_ids, mm_token_type_ids, image_grids, video_grids_hf,
-    video_grids_per_frame)`. Video emits one timestamp token and one `<|vision_start|>`
-    per **frame**, which is what makes each frame its own contiguous mm-type run — the
-    thing HF's `itertools.groupby` over `mm_token_type_ids` keys off. `video_grids_hf`
-    is the `[T, h, w]` form HF is handed (it splits internally); `video_grids_per_frame`
-    is the split form our function requires.
+    video_grids_per_step)`. Video emits one timestamp token and one `<|vision_start|>` per
+    **temporal patch**, which is what makes each one its own contiguous mm-type run — the
+    thing HF's `itertools.groupby` over `mm_token_type_ids` keys off. `video_grids_hf` is
+    the `[grid_t, h, w]` form HF is handed (it splits internally); `video_grids_per_step`
+    is the split form our function requires. The first number in each `("video", ...)`
+    entry below is therefore `grid_t` — temporal patches, i.e. frame pairs — not raw frames.
     """
     merge = ids.merge
     token_ids: list[int] = []
     mm_types: list[int] = []
     image_grids: list[list[int]] = []
     video_grids_hf: list[list[int]] = []
-    video_grids_per_frame: list[list[int]] = []
+    video_grids_per_step: list[list[int]] = []
 
     for kind, arg in items:
         if kind == "text":
@@ -135,15 +141,15 @@ def _build(items, ids):
             mm_types += [0] + [1] * count + [0]
             image_grids.append([grid_t, height, width])
         elif kind == "video":
-            frames, height, width = arg
-            per_frame = (height // merge) * (width // merge)
-            for frame in range(frames):
-                # 200 + frame stands in for the timestamp text Qwen3.5 emits between
-                # frames; only its being non-video matters to the layout.
-                token_ids += [200 + frame, ids.start] + [ids.video] * per_frame + [ids.end]
-                mm_types += [0, 0] + [2] * per_frame + [0]
-            video_grids_hf.append([frames, height, width])
-            video_grids_per_frame += [[1, height, width]] * frames
+            steps, height, width = arg
+            per_step = (height // merge) * (width // merge)
+            for step in range(steps):
+                # 200 + step stands in for the timestamp text Qwen3.5 emits before each
+                # temporal patch; only its being non-video matters to the layout.
+                token_ids += [200 + step, ids.start] + [ids.video] * per_step + [ids.end]
+                mm_types += [0, 0] + [2] * per_step + [0]
+            video_grids_hf.append([steps, height, width])
+            video_grids_per_step += [[1, height, width]] * steps
         else:  # pragma: no cover - guards the table below against typos
             raise AssertionError(f"unknown item kind {kind!r}")
 
@@ -152,22 +158,22 @@ def _build(items, ids):
         mm_types,
         image_grids or None,
         video_grids_hf or None,
-        video_grids_per_frame or None,
+        video_grids_per_step or None,
     )
 
 
-# Layouts chosen to vary every axis the position maths touches: frame count, whether the
+# Layouts chosen to vary every axis the position maths touches: temporal-patch count, whether the
 # frame is tall/wide/square (the advance is max(h, w) // merge, so h == w would hide an
 # axis swap), interleaving with images, more than one clip, and clips with no separating
 # text at either end.
 LAYOUTS = [
-    ("one frame", [("text", 3), ("video", (1, 4, 6)), ("text", 2)]),
-    ("two frames", [("text", 3), ("video", (2, 4, 6)), ("text", 2)]),
-    ("three frames", [("text", 1), ("video", (3, 4, 6)), ("text", 1)]),
-    ("five frames", [("text", 2), ("video", (5, 6, 4)), ("text", 3)]),
-    ("tall frames h>w", [("text", 2), ("video", (3, 12, 4))]),
-    ("wide frames w>h", [("text", 2), ("video", (3, 4, 12))]),
-    ("square frames", [("text", 2), ("video", (4, 8, 8))]),
+    ("one step", [("text", 3), ("video", (1, 4, 6)), ("text", 2)]),
+    ("two steps", [("text", 3), ("video", (2, 4, 6)), ("text", 2)]),
+    ("three steps", [("text", 1), ("video", (3, 4, 6)), ("text", 1)]),
+    ("five steps", [("text", 2), ("video", (5, 6, 4)), ("text", 3)]),
+    ("tall steps h>w", [("text", 2), ("video", (3, 12, 4))]),
+    ("wide steps w>h", [("text", 2), ("video", (3, 4, 12))]),
+    ("square steps", [("text", 2), ("video", (4, 8, 8))]),
     ("video then image", [("video", (2, 4, 6)), ("image", (1, 6, 8))]),
     ("image then video", [("image", (1, 6, 8)), ("video", (2, 4, 6))]),
     ("two videos", [("video", (2, 4, 6)), ("text", 2), ("video", (3, 6, 4))]),
@@ -179,7 +185,7 @@ LAYOUTS = [
 
 @pytest.mark.parametrize("name,items", LAYOUTS, ids=[n for n, _ in LAYOUTS])
 def test_video_positions_match_hf_exactly(env, name, items):
-    """One `[1, h, w]` row per frame reproduces HF element for element."""
+    """One `[1, h, w]` row per temporal patch reproduces HF element for element."""
     oracle, ours, ids = env
     token_ids, mm_types, image_grids, video_hf, video_split = _build(items, ids)
 
@@ -206,7 +212,7 @@ def test_video_positions_match_hf_exactly(env, name, items):
 def test_temporal_knobs_are_inert_for_qwen3_5(env, second_per_grid, tokens_per_second):
     """`second_per_grid_ts` and `tokens_per_second` cannot affect a Qwen3.5 video.
 
-    Every frame is its own `t == 1` block, so the T row is just the block's start
+    Every temporal patch is its own `t == 1` block, so the T row is just the block's start
     position and there is nothing for a temporal scale to multiply. HF's Qwen3.5
     `get_rope_index` has no such argument at all. Asserted rather than commented because
     it is the reason video needs no new temporal maths — if this ever fails, the two
@@ -231,10 +237,10 @@ def test_temporal_knobs_are_inert_for_qwen3_5(env, second_per_grid, tokens_per_s
 
 
 def test_hf_shaped_video_grid_is_a_clear_error(env):
-    """Handing in HF's own `[[T, h, w]]` must explain itself, not raise IndexError.
+    """Handing in HF's own `[[grid_t, h, w]]` must explain itself, not raise IndexError.
 
-    This is the mistake anyone wiring up video will make first, because `[[T, h, w]]` is
-    exactly what HF's video processor emits. It has to fail — the per-frame blocks would
+    This is the mistake anyone wiring up video will make first, because `[[grid_t, h, w]]`
+    is exactly what HF's video processor emits. It has to fail — the per-step blocks would
     otherwise consume grids that do not exist — but it must fail legibly.
     """
     _oracle, ours, ids = env
