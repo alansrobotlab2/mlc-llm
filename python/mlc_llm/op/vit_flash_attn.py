@@ -44,13 +44,73 @@ from typing import Tuple
 from tvm.relax.frontend.nn import Tensor, op
 from tvm.script import tirx as T
 
-# Tile shape, from the six-way sweep in scripts/vit_flash_probe.cu. BM64/BN32/16x16 won
-# at every sequence length measured (1260, 2520, 5040) and the ranking was identical at
-# all three. Note the 8-CTA config loses to this 3-CTA one: occupancy is not the lever
-# here, which is the same finding §21.3 reports for the MoE GEMM.
-BM, BN = 64, 32
-TX, TY = 16, 16
-NT = TX * TY
+# Tile shape per head_dim, `(BM, BN, TX, TY)`. Each entry is measured — not derived —
+# by `scripts/vit_flash_tir.py --sweep` at that tower's own (num_heads, seq), against a
+# NumPy reference at every point.
+#
+# There used to be one global tile here, BM64/BN32/16x16, from the six-way sweep in
+# scripts/vit_flash_probe.cu. That sweep never varied TX, and TX turns out to be the
+# lever: halving it doubles the per-thread output tile (RO 4 -> 8) and trades a
+# barrier-heavy 256-thread block for a 128-thread one holding twice the work in
+# registers. Occupancy is not the lever here, the same finding §21.3 reports for the
+# MoE GEMM. head_dim 72 (the 35B tower, 1152/16) could not run this kernel at all
+# before, because the old `supported()` demanded `head_dim % 16 == 0`.
+_TILES = {
+    #  head_dim: (BM, BN, TX, TY)      measured at seq=2520
+    64: (64, 32, 16, 16),  # 1.75 TFLOP/s, 11.12 ms/layer  (12 heads) — see below
+    72: (64, 16, 8, 16),   # 1.88 TFLOP/s, 15.58 ms/layer  (16 heads)
+}
+
+# **head_dim 64 is deliberately NOT the fastest tile measured.** `(64, 32, 8, 16)` runs
+# 1.86 TFLOP/s against this one's 1.75 and takes the 0.8B tower from 178.8 ms to 171.5
+# (−4.1%, reproduced twice each). It is not shipped, because it costs the thing the 0.8B
+# exists to provide.
+#
+# The 0.8B is the *control* — §4's whole correctness argument is that it runs the
+# identical VL code path unquantized and reproduces the HF reference exactly, which is
+# what licenses believing the 35B. Teacher-forced survives the faster tile intact
+# (184/184, 0 disagreements, logit corr 0.99994–0.99998), but free-running does not:
+# prompt 4 of `reference_outputs_vl5.pt` diverges at step 13 on a **0.125-nat near-tie**,
+# 50/50 -> 13/50. Nothing is wrong with either answer — both libs disagree with the
+# reference at that token under teacher forcing, it is under the τ=2.0 bar, and changing
+# `PARTS` from 4 to 2 reorders the softmax partial sums in the last fp32 bits, which is
+# enough to settle a coin flip either way. But "free-running reproduces the reference
+# trajectory with no divergence at all" is the headline claim, and 7 ms on a model that
+# is not the deployment target does not buy it back.
+#
+# The 35B is where the time actually is, and it takes head_dim 72, so it keeps its
+# winner regardless of this.
+
+
+def _tile_constraints(head_dim: int, tile) -> str:
+    """Why ``tile`` cannot express ``head_dim``, or "" if it can.
+
+    These are the kernel's *structural* requirements, read off the body below rather
+    than guessed: every register tile and cooperative load has to divide evenly, and
+    the softmax's ``PARTS`` threads-per-row has to tile ``BN``. Note what is **not**
+    here — the old guard also demanded ``(head_dim // TX) % 4 == 0`` for float4 reads
+    of ``Vs``, but nothing in this kernel asks for float4; it is whatever the CUDA
+    compiler makes of the unrolled contiguous reads. That clause cost head_dim 72 the
+    whole kernel, and at head_dim 72 the fastest tile of all has ``RO == 9``.
+    """
+    BM, BN, TX, TY = tile
+    NT = TX * TY
+    if BM % TY:
+        return f"BM {BM} % TY {TY}"
+    if BN % TX:
+        return f"BN {BN} % TX {TX}"
+    if head_dim % TX:
+        return f"head_dim {head_dim} % TX {TX}"
+    if NT % BM:
+        return f"NT {NT} % BM {BM}"
+    parts = NT // BM
+    if BN % parts:
+        return f"BN {BN} % PARTS {parts}"
+    if NT < BN:
+        return f"NT {NT} < BN {BN} (the Ks pad column is written by tid < BN)"
+    if (BM * head_dim) % NT or (BN * head_dim) % NT:
+        return "a cooperative load does not divide across the thread block"
+    return ""
 
 # A finite -inf. exp(NEG - m) underflows to 0, which is what zeroes the accumulator on
 # the first tile; a true -inf would make the first correction NaN.
@@ -65,9 +125,13 @@ def _flash_func(num_heads: int, head_dim: int, scaling: float):
     varies with the image, and §20.8 already refuted pinning it.
     """
     D = head_dim
+    assert supported(head_dim), f"no measured flash tile for head_dim={head_dim}"
+    BM, BN, TX, TY = _TILES[head_dim]
+    why = _tile_constraints(head_dim, _TILES[head_dim])
+    assert not why, f"tile {_TILES[head_dim]} cannot express head_dim={head_dim}: {why}"
+    NT = TX * TY
     RM, RN, RO = BM // TY, BN // TX, D // TX   # rows, score cols, output cols per thread
     PARTS = NT // BM                            # threads cooperating on one softmax row
-    assert supported(head_dim), f"head_dim={head_dim} is outside this tile's constraints"
 
     @T.prim_func(private=True)
     def flash_attn(var_q: T.handle, var_k: T.handle, var_v: T.handle, var_o: T.handle):
@@ -86,8 +150,10 @@ def _flash_func(num_heads: int, head_dim: int, scaling: float):
                         T.writes(O[:, :, :])
                         # Padding is per-buffer and deliberate: Qs/Ks are read down a
                         # column (stride D+1 puts the TX readers on distinct banks)
-                        # while Vs is read along a row as a float4 (no padding, so the
-                        # 16 B lanes tile the 32 banks exactly).
+                        # while Vs is read along a row and left unpadded. At RO % 4 == 0
+                        # nvcc can widen that row read to a float4, whose 16 B lanes tile
+                        # the 32 banks exactly; nothing here requires it, and head_dim 72
+                        # ships RO == 9 and is the faster tile anyway (see `_TILES`).
                         Qs = T.sblock_alloc_buffer((BM, D + 1), "float32", scope="shared")
                         Ks = T.sblock_alloc_buffer((BN, D + 1), "float32", scope="shared")
                         Vs = T.sblock_alloc_buffer((BN, D), "float32", scope="shared")
@@ -208,21 +274,16 @@ def _flash_func(num_heads: int, head_dim: int, scaling: float):
 
 
 def supported(head_dim: int) -> bool:
-    """Whether this tile shape can cover ``head_dim``.
+    """Whether a **measured** tile exists for ``head_dim``.
 
-    The tile is fixed (it won the six-way sweep at ``head_dim=64``, which is what
-    Qwen3.5-VL's tower uses), so a tower with a different head dimension has to fall
-    back rather than fail: ``RO = head_dim // TX`` has to be a whole multiple of 4 for
-    the float4 reads of ``Vs``, and both cooperative loads have to divide evenly across
-    the thread block. Checked here rather than asserted at the call site so that
-    defaulting this ON cannot break a model it was never measured against.
+    Membership in `_TILES`, not arithmetic. A head_dim absent from the table falls back
+    to the three-kernel path rather than failing, so defaulting this ON cannot break a
+    tower it was never measured against — but the reason for falling back is now "nobody
+    has swept this head_dim yet", which is fixable by running the sweep, rather than a
+    divisibility test that quietly excluded a whole model. `_tile_constraints` says
+    whether a candidate tile is *expressible*; only measurement says it is good.
     """
-    return (
-        head_dim % TX == 0
-        and (head_dim // TX) % 4 == 0
-        and BM * head_dim % NT == 0
-        and BN * head_dim % NT == 0
-    )
+    return head_dim in _TILES
 
 
 def enabled(head_dim: int) -> bool:

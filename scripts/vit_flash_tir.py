@@ -7,22 +7,28 @@
 to be TIR (CLAUDE.md), so the open question is not "is flash attention faster" — that
 is answered — but "can TIR express it at the rate that makes it faster".
 
-This is the same kernel as the .cu probe, written in TIR against a **symbolic** sequence
-length, standing alone: no model, no compile pipeline, no integration. It answers the
-rate question and nothing else. If TIR lands near 1.77 TFLOP/s, item 0r is green and the
-remaining work is integration. If it lands near dlight's 1.03, item 0r is dead and the
-44 ms was never reachable.
+This compiles **the shipped kernel itself** — `mlc_llm.op.vit_flash_attn._flash_func` —
+standing alone: no model, no compile pipeline, no integration. It used to hold a second
+copy of the TIR, which could drift from the one that ships and would then be measuring
+nothing. Correctness is checked against a NumPy reference at sequence lengths that are
+not multiples of the tile, so the partial-tile paths are exercised — the .cu probe's bar.
 
-Correctness is checked against a NumPy reference at sequence lengths that are not
-multiples of the tile, so the partial-tile paths are exercised — the .cu probe's bar.
+It is also where `_TILES` comes from. `--sweep` enumerates every tile shape the kernel
+can be *instantiated* at for a head_dim (the structural constraints live in
+`vit_flash_attn._tile_constraints`, so this cannot disagree with what ships), verifies
+each against NumPy, and times it. Both table entries were chosen here:
 
     source .envrc.local
-    python scripts/vit_flash_tir.py
+    python scripts/vit_flash_tir.py                              # the shipped 0.8B tile
+    python scripts/vit_flash_tir.py --head-dim 72 --heads 16      # the shipped 35B tile
+    python scripts/vit_flash_tir.py --head-dim 72 --heads 16 --sweep
     python scripts/vit_flash_tir.py --seqs 1260,2520,5040
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import itertools
 import os
 import sys
 
@@ -30,152 +36,34 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
 import numpy as np  # noqa: E402
 import tvm  # noqa: E402
-from tvm.script import tirx as T  # noqa: E402
 
-# The cat fixture at the tower's native patch count, and the tower's own config.
+from mlc_llm.op import vit_flash_attn  # noqa: E402
+
+# The tower's own config: the cat fixture at its native patch count.
 H, D, LAYERS = 12, 64, 12
-BM, BN = 64, 32          # query rows and key columns per CTA
-TX, TY = 16, 16          # thread grid; NT = 256
-NT = TX * TY
-RM, RN, RO = BM // TY, BN // TX, D // TX     # 4 rows, 2 score cols, 4 output cols
-PARTS = NT // BM         # threads cooperating on one softmax row
-NEG = -3.0e38            # a finite -inf: exp(NEG - m) underflows to 0, which is what
-                         # zeroes `acc` on the first tile without introducing a NaN
 
 
-@T.prim_func
-def flash_attn(var_q: T.handle, var_k: T.handle, var_v: T.handle, var_o: T.handle,
-               scale: T.float32):
-    T.func_attr({"tir.noalias": True, "global_symbol": "flash_attn"})
-    seq = T.int32()
-    Q = T.match_buffer(var_q, (H, seq, D), "float32")
-    K = T.match_buffer(var_k, (H, seq, D), "float32")
-    V = T.match_buffer(var_v, (H, seq, D), "float32")
-    O = T.match_buffer(var_o, (H, seq, D), "float32")
+@contextlib.contextmanager
+def _tile(head_dim: int, shape):
+    """Build the shipped kernel at `shape` instead of its table entry, for the sweep."""
+    saved = vit_flash_attn._TILES.get(head_dim)  # noqa: SLF001
+    vit_flash_attn._TILES[head_dim] = shape  # noqa: SLF001
+    try:
+        yield
+    finally:
+        if saved is None:
+            vit_flash_attn._TILES.pop(head_dim, None)  # noqa: SLF001
+        else:
+            vit_flash_attn._TILES[head_dim] = saved  # noqa: SLF001
 
-    for bx in T.thread_binding(T.ceildiv(seq, BM), thread="blockIdx.x"):
-        for by in T.thread_binding(H, thread="blockIdx.y"):
-            for tid in T.thread_binding(NT, thread="threadIdx.x"):
-                with T.sblock("cta"):
-                    T.reads(Q[0:H, 0:seq, 0:D], K[0:H, 0:seq, 0:D], V[0:H, 0:seq, 0:D])
-                    T.writes(O[0:H, 0:seq, 0:D])
-                    # Padding matches the .cu probe and is deliberate: Qs/Ks are read
-                    # down a column, Vs along a row.
-                    Qs = T.sblock_alloc_buffer((BM, D + 1), "float32", scope="shared")
-                    Ks = T.sblock_alloc_buffer((BN, D + 1), "float32", scope="shared")
-                    Vs = T.sblock_alloc_buffer((BN, D), "float32", scope="shared")
-                    Ss = T.sblock_alloc_buffer((BM, BN + 1), "float32", scope="shared")
-                    rmax = T.sblock_alloc_buffer((BM,), "float32", scope="shared")
-                    rsum = T.sblock_alloc_buffer((BM,), "float32", scope="shared")
-                    rnew = T.sblock_alloc_buffer((BM,), "float32", scope="shared")
-                    rcor = T.sblock_alloc_buffer((BM,), "float32", scope="shared")
-                    # Partial reductions. The .cu probe uses a warp butterfly here; TIR
-                    # has no portable shuffle, so the partials land in shared and this
-                    # kernel pays 6 barriers per tile against the .cu probe's 3.
-                    pmax = T.sblock_alloc_buffer((BM, PARTS), "float32", scope="shared")
-                    psum = T.sblock_alloc_buffer((BM, PARTS), "float32", scope="shared")
-                    acc = T.sblock_alloc_buffer((RM, RO), "float32", scope="local")
-                    sreg = T.sblock_alloc_buffer((RM, RN), "float32", scope="local")
-                    tmp = T.sblock_alloc_buffer((1,), "float32", scope="local")
 
-                    tx: T.int32 = tid % TX
-                    ty: T.int32 = tid // TX
-                    row: T.int32 = tid // PARTS
-                    part: T.int32 = tid % PARTS
-
-                    for i in T.serial(BM * D // NT):
-                        flat: T.int32 = i * NT + tid
-                        Qs[flat // D, flat % D] = T.if_then_else(
-                            bx * BM + flat // D < seq,
-                            Q[by, bx * BM + flat // D, flat % D] * scale,
-                            T.float32(0),
-                        )
-                    if tid < BM:
-                        rmax[tid] = T.float32(NEG)
-                        rsum[tid] = T.float32(0)
-                        # Keep the pad columns inside the touched region, or
-                        # CompactBufferAllocation removes them and every strided read
-                        # collapses onto one bank. Measured: 0.78 -> see §22.3.
-                        Qs[tid, D] = T.float32(0)
-                        Ss[tid, BN] = T.float32(0)
-                        if tid < BN:
-                            Ks[tid, D] = T.float32(0)
-                    for i in T.unroll(RM):
-                        for j in T.unroll(RO):
-                            acc[i, j] = T.float32(0)
-                    T.evaluate(T.tvm_storage_sync("shared"))
-
-                    for nb in T.serial(T.ceildiv(seq, BN)):
-                        n0: T.int32 = nb * BN
-                        for i in T.serial(BN * D // NT):
-                            flat: T.int32 = i * NT + tid
-                            Ks[flat // D, flat % D] = T.if_then_else(
-                                n0 + flat // D < seq,
-                                K[by, n0 + flat // D, flat % D], T.float32(0))
-                            Vs[flat // D, flat % D] = T.if_then_else(
-                                n0 + flat // D < seq,
-                                V[by, n0 + flat // D, flat % D], T.float32(0))
-                        T.evaluate(T.tvm_storage_sync("shared"))
-
-                        # --- S = (Q*scale) @ K^T for this tile ---
-                        for i in T.unroll(RM):
-                            for j in T.unroll(RN):
-                                sreg[i, j] = T.float32(0)
-                        for k in T.serial(D):
-                            for i in T.unroll(RM):
-                                for j in T.unroll(RN):
-                                    sreg[i, j] = sreg[i, j] + Qs[ty * RM + i, k] * Ks[tx * RN + j, k]
-                        for i in T.unroll(RM):
-                            for j in T.unroll(RN):
-                                Ss[ty * RM + i, tx * RN + j] = T.if_then_else(
-                                    n0 + tx * RN + j < seq, sreg[i, j], T.float32(NEG))
-                        T.evaluate(T.tvm_storage_sync("shared"))
-
-                        # --- online softmax: PARTS threads per row, reduced via shared ---
-                        tmp[0] = T.float32(NEG)
-                        for c in T.serial(BN // PARTS):
-                            tmp[0] = T.max(tmp[0], Ss[row, c * PARTS + part])
-                        pmax[row, part] = tmp[0]
-                        T.evaluate(T.tvm_storage_sync("shared"))
-                        if tid < BM:
-                            tmp[0] = rmax[tid]
-                            for q in T.serial(PARTS):
-                                tmp[0] = T.max(tmp[0], pmax[tid, q])
-                            rnew[tid] = tmp[0]
-                        T.evaluate(T.tvm_storage_sync("shared"))
-                        tmp[0] = T.float32(0)
-                        for c in T.serial(BN // PARTS):
-                            Ss[row, c * PARTS + part] = T.exp(
-                                Ss[row, c * PARTS + part] - rnew[row])
-                            tmp[0] = tmp[0] + Ss[row, c * PARTS + part]
-                        psum[row, part] = tmp[0]
-                        T.evaluate(T.tvm_storage_sync("shared"))
-                        if tid < BM:
-                            tmp[0] = T.float32(0)
-                            for q in T.serial(PARTS):
-                                tmp[0] = tmp[0] + psum[tid, q]
-                            # exp(NEG - mnew) underflows to 0, which is what zeroes `acc`
-                            # on the first tile without introducing a NaN.
-                            rcor[tid] = T.exp(rmax[tid] - rnew[tid])
-                            rsum[tid] = rsum[tid] * rcor[tid] + tmp[0]
-                            rmax[tid] = rnew[tid]
-                        T.evaluate(T.tvm_storage_sync("shared"))
-
-                        # --- O = O*corr + P @ V ---
-                        for i in T.unroll(RM):
-                            for j in T.unroll(RO):
-                                acc[i, j] = acc[i, j] * rcor[ty * RM + i]
-                        for k in T.serial(BN):
-                            for i in T.unroll(RM):
-                                for j in T.unroll(RO):
-                                    acc[i, j] = acc[i, j] + Ss[ty * RM + i, k] * Vs[k, tx * RO + j]
-                        T.evaluate(T.tvm_storage_sync("shared"))
-
-                    for i in T.unroll(RM):
-                        if bx * BM + ty * RM + i < seq:
-                            for j in T.unroll(RO):
-                                O[by, bx * BM + ty * RM + i, tx * RO + j] = (
-                                    acc[i, j] / rsum[ty * RM + i])
+def build(target, heads: int, head_dim: int, scale: float, shape=None):
+    """Compile the shipped PrimFunc. `shape` overrides the table entry."""
+    ctx = _tile(head_dim, shape) if shape else contextlib.nullcontext()
+    with ctx:
+        func = vit_flash_attn._flash_func(heads, head_dim, scale)  # noqa: SLF001
+    func = func.with_attr("global_symbol", "flash_attn")
+    return tvm.compile(func, target=target)
 
 
 def reference(q, k, v, scale):
@@ -188,26 +76,106 @@ def reference(q, k, v, scale):
     return out
 
 
+def _inputs(dev, heads, seq, head_dim, seed=0):
+    rng = np.random.default_rng(seed)
+    q, k, v = (rng.standard_normal((heads, seq, head_dim), dtype="float32") * 0.3
+               for _ in range(3))
+    tq, tk, tv = (tvm.runtime.tensor(x, device=dev) for x in (q, k, v))
+    to = tvm.runtime.tensor(np.zeros((heads, seq, head_dim), "float32"), device=dev)
+    return (q, k, v), (tq, tk, tv, to)
+
+
+def _candidates(head_dim: int):
+    """Every tile the kernel can be instantiated at, per its structural constraints."""
+    out = []
+    for BM, BN, TX, TY in itertools.product(
+        (32, 64, 128), (16, 32, 36, 48, 64, 72), range(1, 65), (4, 8, 16, 32)
+    ):
+        NT = TX * TY
+        if not 64 <= NT <= 1024:
+            continue
+        if vit_flash_attn._tile_constraints(head_dim, (BM, BN, TX, TY)):  # noqa: SLF001
+            continue
+        RM, RN, RO = BM // TY, BN // TX, head_dim // TX
+        if RM * (RN + RO) > 200:                       # register-tile sanity
+            continue
+        PARTS = NT // BM
+        smem = (BM * (head_dim + 1) + BN * (head_dim + 1) + BN * head_dim
+                + BM * (BN + 1) + 4 * BM + 2 * BM * PARTS) * 4
+        if smem > 100 * 1024:
+            continue
+        out.append((BM, BN, TX, TY))
+    return out
+
+
+def sweep(dev, target, heads, head_dim, seq, repeat):
+    """Verify then time every expressible tile. This is where `_TILES` comes from."""
+    cands = _candidates(head_dim)
+    print(f"\n[sweep] head_dim={head_dim} heads={heads} seq={seq}: "
+          f"{len(cands)} expressible tiles")
+    (q, k, v), tensors = _inputs(dev, heads, seq, head_dim)
+    scale = 1.0 / np.sqrt(head_dim)
+    ref = reference(q, k, v, scale)
+    flop = 2.0 * 2.0 * heads * seq * seq * head_dim
+
+    rows = []
+    for shape in cands:
+        tag = "BM%-4d BN%-4d TX%-3d TY%-3d NT%-4d" % (*shape, shape[2] * shape[3])
+        try:
+            mod = build(target, heads, head_dim, scale, shape)
+            mod["flash_attn"](*tensors)
+            dev.sync()
+            err = float(np.abs(tensors[3].numpy() - ref).max())
+            if not np.isfinite(err) or err > 2e-5:
+                print(f"  {tag}  *** MISMATCH *** {err:.2e}")
+                continue
+            ms = mod.mod.time_evaluator("flash_attn", dev, number=1, repeat=repeat)(
+                *tensors).median * 1e3
+            tf = flop / (ms * 1e-3) / 1e12
+            rows.append((tf, ms, tag))
+            print(f"  {tag}  {ms:8.2f} ms  {tf:5.2f} TFLOP/s  err={err:.1e}")
+        except Exception as exc:  # noqa: BLE001 - a tile that will not compile is a result
+            print(f"  {tag}  skipped ({type(exc).__name__})")
+
+    print(f"\n[sweep] best for head_dim={head_dim}:")
+    for tf, ms, tag in sorted(rows, reverse=True)[:5]:
+        print(f"  {tag}  {ms:8.2f} ms  {tf:5.2f} TFLOP/s")
+    return rows
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--seqs", default="1260,2520,5040")
     p.add_argument("--repeat", type=int, default=10)
+    p.add_argument("--heads", type=int, default=H)
+    p.add_argument("--head-dim", type=int, default=D)
+    p.add_argument("--sweep", action="store_true",
+                   help="time every expressible tile, not just the shipped one")
     cli = p.parse_args()
 
     dev = tvm.cuda(0)
     target = tvm.target.Target.from_device(dev)
-    mod = tvm.compile(flash_attn, target=target)
-    scale = 1.0 / np.sqrt(D)
+    heads, head_dim = cli.heads, cli.head_dim
+    scale = 1.0 / np.sqrt(head_dim)
+
+    if cli.sweep:
+        sweep(dev, target, heads, head_dim, int(cli.seqs.split(",")[0]) if cli.seqs else 2520,
+              cli.repeat)
+        return
+
+    shape = vit_flash_attn._TILES.get(head_dim)  # noqa: SLF001
+    if shape is None:
+        print(f"no tile for head_dim={head_dim}; run with --sweep to find one")
+        sys.exit(1)
+    print(f"[tile] head_dim={head_dim} heads={heads} -> BM/BN/TX/TY = {shape}")
+    mod = build(target, heads, head_dim, scale)
 
     # Correctness first: a fast wrong kernel answers nothing.
     for s in (200, 1000):
-        rng = np.random.default_rng(0)
-        q, k, v = (rng.standard_normal((H, s, D), dtype="float32") * 0.3 for _ in range(3))
-        tq, tk, tv = (tvm.runtime.tensor(x, device=dev) for x in (q, k, v))
-        to = tvm.runtime.tensor(np.zeros((H, s, D), "float32"), device=dev)
-        mod["flash_attn"](tq, tk, tv, to, scale)
+        (q, k, v), tensors = _inputs(dev, heads, s, head_dim)
+        mod["flash_attn"](*tensors)
         dev.sync()
-        err = np.abs(to.numpy() - reference(q, k, v, scale)).max()
+        err = np.abs(tensors[3].numpy() - reference(q, k, v, scale)).max()
         print(f"[verify] seq={s:<5} (partial m- and n-tiles) max abs diff {err:.3e}  "
               f"{'OK' if err < 2e-5 else '*** MISMATCH ***'}")
         if not err < 2e-5:
@@ -217,13 +185,10 @@ def main() -> None:
     print(f"\n{'seq':>6} {'ms/layer':>9} {'TFLOP/s':>9} {'% peak':>8}   "
           f"vs the .cu probe / vs dlight's 1.03")
     for s in (int(x) for x in cli.seqs.split(",")):
-        rng = np.random.default_rng(0)
-        q, k, v = (rng.standard_normal((H, s, D), dtype="float32") * 0.3 for _ in range(3))
-        tq, tk, tv = (tvm.runtime.tensor(x, device=dev) for x in (q, k, v))
-        to = tvm.runtime.tensor(np.zeros((H, s, D), "float32"), device=dev)
+        _arrays, tensors = _inputs(dev, heads, s, head_dim)
         ms = mod.mod.time_evaluator("flash_attn", dev, number=1, repeat=cli.repeat)(
-            tq, tk, tv, to, scale).median * 1e3
-        flop = 2.0 * 2.0 * H * s * s * D
+            *tensors).median * 1e3
+        flop = 2.0 * 2.0 * heads * s * s * head_dim
         tf = flop / (ms * 1e-3) / 1e12
         print(f"{s:6d} {ms:9.2f} {tf:9.2f} {100 * flop / (ms * 1e-3) / peak:7.1f}%   "
               f"{tf / 1.77:5.2f}x / {tf / 1.03:5.2f}x")

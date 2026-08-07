@@ -39,13 +39,25 @@ window, so a clip is simply N `ImageData` plus text and every existing path alre
 Against an HF reference built with a clip it scores **29/29 teacher-forced with free-running
 reproducing the trajectory completely** (§5.6).
 
+**Video now accepts real containers too** — mp4/mkv/webm through PyAV, decoding only the frames
+sampling keeps rather than the whole clip (§5.6).
+
+**And the 35B tower is 36.5% faster: 976.97 → 620.02 ms.** Flash attention had never run on it,
+because `supported()` demanded `head_dim % 16 == 0` and the tower's is 72. The kernel was fine;
+the *tile* was the problem, and specifically `TX`, which the original six-way sweep never varied.
+A proper sweep found a tile for head_dim 72 that beats the shipping head_dim 64 one (1.88 vs
+1.75 TFLOP/s). That also retires the standing claim that static shape specialization is worth
+34% on this model — it was worth 34% only against the 406 MB score tensor flash never
+materializes, and is worth 4.7% now (§3, §5.7).
+
 **Bottom line: the model is correct, measurable, and servable to an ordinary client over HTTP —
-images and video, the 0.8B single or concurrent, the 35B single-sequence by design. There is no
-known correctness gap left.** Three things that read as gaps are design constraints, each now
-named where someone will trip over it: the 35B's batch-1 decode (a 51× MoE gemv specialisation,
-§5.5.2), batched prefill (an RNN state cannot run a forward across a sequence boundary, §5.5.1),
-and prefix caching for VL requests (images never enter the radix tree, §5.2). The only open item
-is a video container decoder, which is a dependency decision (§5.6).
+images and video, containers or frame lists, the 0.8B single or concurrent, the 35B
+single-sequence by design. There is no known correctness gap left.** Four things that read as
+gaps are design constraints, each now named where someone will trip over it: the 35B's batch-1
+decode (a 51× MoE gemv specialisation, §5.5.2), batched prefill (an RNN state cannot run a
+forward across a sequence boundary, §5.5.1), prefix caching for VL requests (images never enter
+the radix tree, §5.2), and `qwen2_5_vl`, which is unreachable code rather than a buggy model
+(§1.5). The largest open item is now perf: concurrent VL ttft is additive.
 
 ---
 
@@ -59,12 +71,12 @@ worth reading before touching anything are the design constraints below and §6'
 
 | | | cost |
 |---|---|---|
-| 1 | **A video container decoder**, if mp4 input matters. `pip install av` (or decord) into `_load_video_frames`'s single extension point — GIF/WebP/APNG and frame lists already work without it. A dependency decision, not a design one | small |
-| 2 | **Perf** (§5.7). The concrete lever is §5.5.1's finding: concurrent VL ttft is **additive**, because prefill is one sequence per step *and* the tower does not overlap across requests. The tower is ~60% of a position on the 0.8B (§3) | open-ended |
-| 3 | **`qwen2_5_vl_model.py:416`** carries the same latent `get_query_positions` bug §5.5 fixed. Still deliberately untouched: there is no built qwen2.5-VL artifact here to test against, so it would be an unverifiable change to another model | needs a build first |
-| — | `tests/multimodal/test_vit_parity_diag.py` errors at **collection** on a `reference_outputs_vl.pt` that no longer exists (the cache is `_vl5`). Pre-existing since `f667b07e`; it takes the whole directory down without `--ignore` | one line, unverifiable here |
+| 1 | **Concurrent VL ttft is additive** (§5.5.1) — prefill runs one sequence per step *and* the tower does not overlap across requests. Now the largest item by some distance: the per-request tower cost itself just came down 36.5% (§5.7), so overlap is what is left | open-ended |
+| 2 | **Reviving `qwen2_5_vl`** — a registration, two threaded C++ branches, a checkpoint, a conversion and a compile. See the block below; it is a project, not a fix, and it is a different model family from this one's goal | large |
+| 3 | **`video_min_pixels`/`video_max_pixels`** are stamped by `gen_config` but absent from both shipped `mlc-chat-config.json`, so video falls back to the correct built-in constants. Re-run `gen_config` to have them in the file | one command |
+| — | The three items that used to be here — a video container decoder, the flash tile for `head_dim` 72, and `qwen2_5_vl_model.py:416` — are **done**. §5.6, §5.7, and the block below | — |
 
-### Three things that look like gaps and are design constraints
+### Four things that look like gaps and are design constraints
 
 Each is named at the place someone would trip over it, because each cost time to rediscover:
 
@@ -78,8 +90,29 @@ Each is named at the place someone would trip over it, because each cost time to
   recurrence would run across the sequence boundary. Qwen3.5 is hybrid at both sizes. §5.5.1.
 * **VL requests never prefix-cache** — an image-bearing request never enters the radix tree, so
   it is safe by construction and reuses nothing. Text prompts on a VL build do cache. §5.2.
+* **`qwen2_5_vl` cannot run at all, and never could here.** It has no entry in `model.py`'s
+  `MODELS` — `git log -S` says it never has on this branch — so `convert_weight`, `gen_config`
+  and `compile` cannot target it; the directory is unreachable from every CLI path. And it is a
+  pure-attention VL model, so `require_mrope_positions_` is true for it while the *non-hybrid*
+  prefill and decode branches in `cpp/serve/model.cc` `ICHECK`-abort on exactly that predicate
+  (`6b52b73f` added those guards and says so). Its position plumbing has been fixed anyway
+  (`a17d734c`, three bugs including a decode delta that was a folded constant zero), because the
+  trap was worth defusing — but **fixing it changed nothing observable**, and a handoff entry
+  reading "needs a build first" was optimistic: there is nothing to build.
 
-### What this session added
+### What the latest session added
+
+The whole of §1.5's old work queue, and the perf item turned out to be one constant.
+
+| | |
+|---|---|
+| **35B tower −36.5%** | 976.97 → 620.02 ms. Flash attention now runs at head_dim 72; `TX` was the lever the original six-way sweep never varied (§5.7) |
+| **claim retired** | static shape specialization is *not* worth 34% on the 35B. That was the 406 MB score tensor flash never materializes; on top of flash it is 4.7%, back in line with §20.8 (§3) |
+| **mp4 decodes** | via PyAV, decoding only the frames sampling keeps rather than the whole clip — a long clip never lands on the heap (§5.6) |
+| **finding** | `qwen2_5_vl` is unreachable code, not a latently buggy model: no `MODELS` entry, and the C++ non-hybrid paths `ICHECK`-abort for it. Its three position bugs are fixed anyway; fixing them changed nothing observable |
+| tile discipline | head_dim 64 keeps its *slower* proven tile on purpose — the faster one costs the 0.8B control's free-running exactness for 7 ms (§5.7) |
+
+### What the session before it added
 
 Positions, preprocessing, prompt assembly, the `video_url` surface, an end-to-end run, and
 token-level parity for **video**; a batch > 1 numerical gate for images; the 35B rebuild; and two
@@ -103,9 +136,11 @@ and `vl_serve_http_gate.py` **fails on a cold server** for reasons unrelated to 
 
 | | use | note |
 |---|---|---|
-| `dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so` | **the 0.8B VL** | has the concurrency fix + prefix-cache entries. All script defaults point here. `lib_vl3.so` is the pre-fix lib, kept only for A/B |
-| `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_batchfix.so` | **the 35B VL** | carries the `_build_decode_position_ids` fix. 22007.94 MB with a 4K KV cache, i.e. identical to `lib_vl.so` — as an otherwise-unchanged build should be. Still **batch-1 only** (§5.5.2), so the fix it carries is not reachable on this model |
-| `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so` | the previous 35B VL | pre-fix; kept for A/B. Behaves identically in practice, since neither lib can decode at batch > 1 |
+| `dist/qwen3_5-0.8B-vl-q0f16/lib_vl5.so` | **the 0.8B VL** | rebuilt on the §5.7 tile table. Byte-for-byte the same kernel as `lib_vl4.so` — head_dim 64 deliberately kept its proven tile — and re-gated to prove it: 184/184 teacher-forced, 184/184 free-running, gate D at a verified decode batch of 3 |
+| `dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so` | the previous 0.8B VL | equivalent; kept for A/B. `lib_vl3.so` is the pre-concurrency-fix lib |
+| `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_flash72.so` | **the 35B VL** | **flash attention at head_dim 72** (§5.7) — the tower goes 976.97 → 620.02 ms. Also carries the `_build_decode_position_ids` fix. Still **batch-1 only** (§5.5.2) |
+| `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_batchfix.so` | the previous 35B VL | pre-flash; the A/B baseline for the 36.5% |
+| `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so` | the 35B VL before that | pre-concurrency-fix. All three behave identically at batch 1, which is the only batch this model has |
 | `dist/qwen3_5-0.8B-q0f16/lib.so` | text-only 0.8B | the concurrency control that isolated §5.5 |
 | both `mlc-chat-config.json` | regenerated on `qwen3_5_vl` | + `min_pixels`/`max_pixels`; diff vs the old ones is exactly that, so the libs are unaffected. ⚠ **neither carries `video_min_pixels`/`video_max_pixels` yet** — `gen_config` now stamps them, but these configs predate that, so the video path falls back to the correct built-in constants. Re-run `gen_config` to have them in the file |
 | `reference_outputs_vl5.pt` | the **image** reference | 5 prompts, one vision block each |
@@ -121,7 +156,7 @@ and `vl_serve_http_gate.py` **fails on a cold server** for reasons unrelated to 
 | `qwen3_5_moe_vl` model + loader + registration | ✅ 876 params, 1026 HF tensors, **0 missing**, **333/333 visual** |
 | `q4f16_1` with an fp16 tower | ✅ 241 quantized text params, all 333 visual params fp16 (0.83 GiB) |
 | Converted weights | ✅ `dist/qwen3_6-35B-A3B-vl-q4f16_1/` — 19.019 GB, 4.544 bits/param, 217 shards |
-| Compiled lib | ✅ `lib_vl_batchfix.so`, `MLC_MOE_GEMM_V2=1`, 22.0 GB with a 4K KV cache (`lib_vl.so` is the earlier build, same size) |
+| Compiled lib | ✅ `lib_vl_flash72.so`, `MLC_MOE_GEMM_V2=1`, 22.0 GB with a 4K KV cache. Flash at head_dim 72 (§5.7); earlier builds `lib_vl_batchfix.so` / `lib_vl.so` are the same size |
 | Vision tower correctness | ✅ 1.97× / 1.73× of the measured fp16 floor (0.8B control 2.18× / 2.34×) |
 | End-to-end correctness | ✅ implementation exact — see §4 |
 | mRoPE position ids | ✅ `get_mrope_position_ids` matches HF **exactly**, regression-tested |
@@ -172,8 +207,7 @@ tree is healthy; if it is not, nothing below will make sense.
 ```bash
 source .envrc.local     # nothing is on PATH without it
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal tests/python/op/test_mrope.py \
-  tests/python/conversation_template/test_qwen3_5_vl_template.py -q \
-  --ignore=tests/multimodal/test_vit_parity_diag.py     # 92 passed
+  tests/python/conversation_template/test_qwen3_5_vl_template.py -q     # 98 passed
 python scripts/vl_engine_parity_gate.py --positions-only                          # gate A, images
 python scripts/vl_engine_parity_gate.py --cache reference_outputs_vl_video.pt --positions-only
 python scripts/vl_video_gate.py --prompt-only                                     # video, CPU half
@@ -189,11 +223,11 @@ python scripts/vit_tower_parity.py --config 0.8B
 # end-to-end, teacher-forced + margin-scored          (THE gate for the 35B)
 python scripts/vl_teacher_forced_gate.py                       # 35B, defaults
 python scripts/vl_teacher_forced_gate.py --model-dir dist/qwen3_5-0.8B-vl-q0f16 \
-  --lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so --cache reference_outputs_vl5.pt
+  --lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl5.so --cache reference_outputs_vl5.pt
 
 # a running server: images over HTTP, multi-image, concurrency   (gate 7, §5.4)
 python -m mlc_llm serve dist/qwen3_5-0.8B-vl-q0f16 \
-  --model-lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so --mode local --port 8003 &
+  --model-lib dist/qwen3_5-0.8B-vl-q0f16/lib_vl5.so --mode local --port 8003 &
 python scripts/serve_concurrency_probe.py --url http://127.0.0.1:8003   # the isolating control
 python scripts/vl_serve_http_gate.py      --url http://127.0.0.1:8003 --max-side 0
 #   ⚠ run this TWICE and read the second result — on a cold server step 1's baseline pays
@@ -202,7 +236,7 @@ python scripts/vl_serve_http_gate.py      --url http://127.0.0.1:8003 --max-side
 
 # what the radix cache does with an image                      (B4, §5.2 — needs the 35B)
 python scripts/vl_prefix_cache_probe.py --model-dir dist/qwen3_6-35B-A3B-vl-q4f16_1 \
-  --lib dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_batchfix.so
+  --lib dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_flash72.so
 
 # the ENGINE's own positions + teacher-forced agreement       (THE gate for serving, §5.4)
 python scripts/vl_engine_parity_gate.py --positions-only      # gate A alone, no GPU, instant
@@ -238,6 +272,7 @@ python scripts/vl_engine_parity_gate.py --cache reference_outputs_vl_video.pt --
 #   reference silently, with no traceback. 4 frames = 2 blocks, which is all multi-block needs.
 
 # a VIDEO through the tower and the LM                        (§5.6; ~3 min on the 0.8B)
+#   add --container mp4 to run the same four checks through PyAV instead of PIL
 python scripts/vl_video_gate.py --prompt-only   # checks 1-2 alone: no GPU, seconds
 python scripts/vl_video_gate.py --nothink       # all four
 
@@ -247,9 +282,15 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal/test_mrope_vi
   tests/multimodal/test_video_preproc_parity.py tests/multimodal/test_video_prompt_assembly.py \
   tests/multimodal/test_video_url_surface.py -q
 
-# ⚠ tests/multimodal/test_vit_parity_diag.py errors at COLLECTION — it loads a
-# `reference_outputs_vl.pt` that no longer exists (the current cache is `_vl5`). Pre-existing
-# since f667b07e; `--ignore` it or the whole directory fails to collect.
+# tests/multimodal/test_vit_parity_diag.py used to error at COLLECTION and take the whole
+# directory with it — fixed in 3fd48f19; no --ignore needed. It is a printing diagnostic, and
+# `reference_outputs_vl.pt` is a real cache from `validate.py --reference-vl` (NOT a stale name
+# for `_vl5`, which is the separate 5-prompt cache); run that first if you want its output.
+
+# the flash tile: verify the SHIPPED kernel vs NumPy, then time it   (§5.7)
+python scripts/vit_flash_tir.py                             # head_dim 64, the 0.8B
+python scripts/vit_flash_tir.py --head-dim 72 --heads 16    # head_dim 72, the 35B
+python scripts/vit_flash_tir.py --head-dim 72 --heads 16 --sweep   # where _TILES came from
 
 # tower cost, no compile
 python scripts/vit_tower_bench.py --config 35B
@@ -271,24 +312,26 @@ tensors on the two checkpoints.
 
 | leg | 0.8B | 35B-A3B |
 |---|---:|---:|
-| symbolic + flash (**as the 0.8B ships**) | **178.94 ms** | — flash cannot run |
-| symbolic, no flash | 222.12 | **979.18 ms** ← *as the 35B compiles today* |
-| static shapes | 173.70 | **645.53 ms** |
+| symbolic + flash (**as both ship now**) | **178.8 ms** | **620.0 ms** ← *was impossible* |
+| symbolic, no flash | 222.12 | 976.97 ← *as the 35B compiled before* |
+| static shapes + flash | 173.70 | 591.05 |
 
-Two findings, both in §24.3–§24.4:
+**Flash attention now runs on the 35B tower, and that is where the time went: −357 ms, −36.5%.**
+It could not run before, and the reason was a guard, not the kernel —
+[`vit_flash_attn.supported()`](python/mlc_llm/op/vit_flash_attn.py) demanded
+`head_dim % 16 == 0` and the 35B tower's is 1152/16 = **72**. No flag, no warning. §24.3 read
+that correctly as "item 0r's −13.5% does not transfer" and then priced *porting* the tile at
+~190 ms; what it did not do was vary `TX`, and `TX` is the whole lever. See §5.7.
 
-1. **Flash attention silently does not apply to the 35B tower.**
-   [`vit_flash_attn.supported()`](python/mlc_llm/op/vit_flash_attn.py#L210) needs
-   `head_dim % 16 == 0`; the 35B tower's is 1152/16 = **72**. No flag, no warning — the guard is
-   doing what its docstring says. Item 0r's −13.5% ttft does **not** transfer.
-2. **§20.8's "⚠ do not start" on static shape specialization INVERTS on the 35B.** 2.9% on the
-   0.8B, **34.1%** here (979 → 646 ms). Reproduced twice. Without flash the tower materializes a
-   `(16, 2520, 2520)` fp32 score tensor — 406 MB — and symbolic `seq_len` makes dlight tile it
-   blind. `softmax` alone is 4.37 ms × 27 layers ≈ 118 ms.
+That also **retires §24.4's inversion.** Static shape specialization measured 34.1% on the 35B
+(979 → 646) against 2.9% on the 0.8B, which read as "§20.8's ⚠ do not start inverts on the
+bigger model". It does not. The 34% was the `(16, 2520, 2520)` fp32 score tensor — 406 MB — that
+symbolic `seq_len` made dlight tile blind, and flash never materializes it at all. On top of
+flash, static shapes are worth **4.7%** (620.0 → 591.05), back in line with §20.8's original
+finding, and they cost the dynamic resolution the tower exists for. Flash alone (620.0) already
+beats static-shapes-without-flash (645.5) while staying symbolic.
 
-Expect 35B VL ttft ≈ **979 ms embed + prefill**. Neither lever is on the correctness path; they
-overlap (flash removes the tensor static specialization helps tile), so the combined figure must
-be measured, not summed.
+Expect 35B VL ttft ≈ **620 ms embed + prefill**, down from 979.
 
 ---
 
@@ -850,11 +893,28 @@ bracketing, positions vs HF on the *rendered* prompt, and an image and a clip in
 | animated GIF / WebP / APNG | from PIL's per-frame `duration` | PIL iterates these natively |
 | a **list** of per-frame image URLs | unknown → HF's 24 fallback | the form that always works |
 | a single still image | n/a | legal; becomes one temporal patch |
+| **a real container** (mp4/mkv/webm/…) | from the stream header's `average_rate` | via PyAV, `pip install av`. Absent, the old install-line error still fires |
 
-A real container (mp4/mkv/webm) **raises with the install line**. No decoder is present on this
-box — no `av`, `decord`, `cv2`, `imageio`, or `ffmpeg`, and torchvision's default `pyav` backend
-is not installed — and no fallback is attempted on purpose: a half-decoded clip captioned
-confidently is worse than an error.
+**The container decoder is now wired in** (`3fd48f19`), and the part worth knowing is that it
+does not decode the whole clip. HF's own `read_video_pyav` reads the frame count and rate off
+the stream header, samples indices from *that*, and decodes only the sampled ones — a 10-minute
+1080p30 clip is 112 GB of frames if you materialize it. `_LazyContainerFrames` gets the same
+property without changing `_load_video_frames`'s `(frames, source_fps)` contract: `len()` is the
+**source** frame count, which is what `sample_frame_indices` must see and what `video_timestamps`
+labels by, while `__getitem__` decodes on a forward cursor. The existing call site
+(`[all_frames[i] for i in keep]`) therefore decodes exactly `keep`, unedited. Streams whose
+header carries no count — fragmented MP4, some MKV, anything live-muxed — report 0 and are
+counted by decoding through once.
+
+PIL is still tried first, so every form above takes precisely the path it did before. `av` is an
+optional lazy import, no more declared in `requirements.txt` than Pillow or torchvision. Nothing
+falls back silently, which was the original reason to refuse mp4: a header that overstates a
+truncated file raises naming the frame it died on rather than returning a short clip.
+
+`vl_video_gate.py --container mp4` re-runs all four checks with the clip muxed as h264 at the
+same rate, so gif vs mp4 differs only in which decoder reads the bytes. Structurally identical —
+967 tokens, 924 slots, 2 blocks, positions MATCH, check 1 still exact at `0.000e+00` — and on GPU
+it PASSes, reading both subject and motion (*"a tabby cat … walking or trotting on snow"*).
 
 #### End to end — ✅ **a video runs through the tower and the LM**
 
@@ -898,19 +958,51 @@ The gate now handles either modality off one code path: `_segment_prompt` splits
 wrong builder. The image numbers above are unchanged by that refactor, which is how it was
 checked.
 
-**What remains for video:** a container decoder — `pip install av` (or decord) wired into
-`_load_video_frames`, which has the single extension point for it. A dependency decision, not a
-design one; GIF/WebP/APNG and frame lists already work without it.
+**Nothing remains for video.** The container decoder that used to be listed here is done and
+gated (above).
 
 Budget: a 2520-patch image already costs ~979 ms of tower, and frames do not batch across
 requests (§5.5.1), so an 8-frame clip is ~8 s of prefill on the 35B before any text is generated.
 
-### 5.7 Perf, optional and off the correctness path
+### 5.7 Perf — ✅ **the 35B tower is −36.5%, and `TX` was the lever**
 
-| lever | worth | note |
-|---|---:|---|
-| static shape specialization | **~333 ms (−34%)** | §20.8 says don't; §20.8 measured the other model |
-| flash tile for `head_dim` 72 | ~190 ms (−19%) | port `TX`/`RO` off the fixed-64 assumption |
+Both of the levers this section used to list are now resolved, and the answer was one constant.
+
+`vit_flash_attn` had a single global tile, `BM64/BN32/TX16/TY16`, won by the six-way sweep in
+`vit_flash_probe.cu`. That sweep **never varied `TX`**, and every downstream conclusion inherited
+the assumption. Sweeping it properly (`vit_flash_tir.py --sweep`, which now enumerates every tile
+the kernel can be *instantiated* at, verifies each against NumPy, and times it):
+
+| head_dim | tile | TFLOP/s | ms/layer @2520 |
+|---|---|---:|---:|
+| 64 | `BM64 BN32 TX16 TY16` — **ships** | 1.75 | 11.13 |
+| 64 | `BM64 BN32 TX8 TY16` — measured, *not* shipped | **1.86** | 10.51 |
+| 72 | `BM64 BN16 TX8 TY16` — **ships**, newly possible | **1.88** | 15.58 |
+
+Halving `TX` doubles the per-thread output tile and trades a 256-thread block for a 128-thread
+one holding twice the work in registers. At head_dim 72 the winner has `RO == 9` — **not** a
+multiple of 4 — which is exactly what the old guard's `(head_dim // TX) % 4 == 0` clause
+forbade. That clause was there for float4 reads of `Vs`, but nothing in the kernel asks for
+float4; it is whatever nvcc makes of the unrolled contiguous reads. One heuristic, never
+measured, cost the 35B the entire kernel.
+
+`supported()` is now membership in a measured table rather than arithmetic, so a head_dim falls
+back because *nobody has swept it*, which is fixable, rather than because of a divisibility test
+that quietly excluded a model. `_tile_constraints()` holds the kernel's real structural
+requirements — the old guard checked four and the kernel needs seven.
+
+**head_dim 64 deliberately does not ship its fastest tile.** `TX8` is worth −4.1% on the 0.8B
+tower (178.8 → 171.5, reproduced twice each) and keeps teacher-forced at 184/184 with 0
+disagreements — but free-running prompt 4 goes 50/50 → 13/50, diverging at step 13 on a
+**0.125-nat near-tie**. Changing `PARTS` from 4 to 2 reorders the softmax partial sums in the
+last fp32 bits, which is enough to settle a coin flip. Neither answer is wrong and gate B passes
+either way, but the 0.8B is the *control* (§4) and "free-running reproduces the reference with no
+divergence at all" is the claim that licenses believing the 35B. 7 ms on a non-target model does
+not buy that back. The reasoning is recorded in the source next to the table so it is not
+rediscovered as an oversight.
+
+Still open, and now the largest remaining item: concurrent VL ttft is **additive** (§5.5.1) —
+prefill is one sequence per step and the tower does not overlap across requests.
 
 ---
 
@@ -1126,4 +1218,7 @@ tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` const
 | `3a2761f4` | a video **runs end to end**, through the tower and the LM |
 | `03b4ed66` | video **token parity: 29/29**, free-running reproduces the reference exactly |
 | `47f10dcb` | batched prefill closes as **impossible by construction** (RNN state caps it at one sequence) |
-| *HEAD* | docs — this handoff rewritten for a cold start |
+| `34b6ecf3` | docs — handoff rewritten for a cold start |
+| `3fd48f19` | **mp4 decodes**, and decodes only the frames sampling keeps; `test_vit_parity_diag.py`'s collection error fixed |
+| `a17d734c` | `qwen2_5_vl` position plumbing — three bugs, one of them a decode delta folded to constant zero; **and the model turns out to be unreachable** |
+| *HEAD* | **flash attention at head_dim 72: the 35B tower −36.5%**, 976.97 → 620.02 ms. `TX` was the lever the original sweep never varied |
