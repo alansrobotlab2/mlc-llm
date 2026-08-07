@@ -71,10 +71,14 @@ worth reading before touching anything are the design constraints below and §6'
 
 | | | cost |
 |---|---|---|
-| 1 | **Concurrent VL ttft is additive** (§5.5.1) — prefill runs one sequence per step *and* the tower does not overlap across requests. Now the largest item by some distance: the per-request tower cost itself just came down 36.5% (§5.7), so overlap is what is left | open-ended |
-| 2 | **Reviving `qwen2_5_vl`** — a registration, two threaded C++ branches, a checkpoint, a conversion and a compile. See the block below; it is a project, not a fix, and it is a different model family from this one's goal | large |
-| 3 | **`video_min_pixels`/`video_max_pixels`** are stamped by `gen_config` but absent from both shipped `mlc-chat-config.json`, so video falls back to the correct built-in constants. Re-run `gen_config` to have them in the file | one command |
-| — | The three items that used to be here — a video container decoder, the flash tile for `head_dim` 72, and `qwen2_5_vl_model.py:416` — are **done**. §5.6, §5.7, and the block below | — |
+| 1 | **Porting Qwen2.5-VL** — if that model is wanted. Not a revival: `qwen2_5_vl` has no vision tower at all (see the constraints block), so this means writing one, plus preprocessing, a loader, `image_embed` and its C++ wiring. Comparable to the whole Qwen3.5-VL effort in this document | multi-session |
+| — | **There is nothing else.** Every other item is closed: the video container decoder (§5.6), the flash tile and with it *all* remaining VL perf (§5.7), `qwen2_5_vl_model.py:416` (below), the diag collection error, and the `video_min_pixels`/`video_max_pixels` config stamp — both shipped configs now carry them, verified as a byte-level no-op against the built-in fallbacks | — |
+
+**Do not go looking for a latency win.** §5.7 closes concurrent VL ttft with measurements: 94% of
+wall clock at concurrency 8 is already GPU time, prefill scales exactly linearly, offloading
+prompt processing off the event loop measured **identical**, and batching the tower across
+images is algebraically zero. Two of those were built and thrown away. The tower was the only
+lever and it has been pulled.
 
 ### Four things that look like gaps and are design constraints
 
@@ -1017,8 +1021,52 @@ divergence at all" is the claim that licenses believing the 35B. 7 ms on a non-t
 not buy that back. The reasoning is recorded in the source next to the table so it is not
 rediscovered as an oversight.
 
-Still open, and now the largest remaining item: concurrent VL ttft is **additive** (§5.5.1) —
-prefill is one sequence per step and the tower does not overlap across requests.
+#### Concurrent VL ttft — ✅ **closed: the GPU is saturated, there is nothing to overlap**
+
+This was §1.5's item 1 and the last open perf idea. It is not actionable, and the measurements
+say so three separate ways. All on the 0.8B at 560×560 (1600 patches), `max_tokens=8` so ttft
+dominates, server warmed first (trap 21).
+
+**1. 94% of wall clock is already GPU time inside the engine.** Diffing the engine's own
+`engine_prefill_time_sum` / `engine_decode_time_sum` counters across a controlled run:
+
+| N | wall | engine prefill + decode | non-GPU |
+|---:|---:|---:|---:|
+| 1 | 0.258 s | 0.217 s (84%) | 0.041 s |
+| 4 | 0.682 s | 0.627 s (92%) | 0.055 s |
+| 8 | 1.334 s | 1.254 s (94%) | 0.080 s |
+
+Prefill scales exactly linearly (0.134 → 0.533 → 1.068 s). Additivity is arithmetic — N images
+is N towers' worth of irreducible work — not a scheduling defect. Amortized cost per request
+converges to ~163 ms, of which the tower alone is 84 ms.
+
+**2. Taking prompt processing off the event loop changes nothing.** `as_prompt` runs the whole
+image preprocessor inline (33.5 ms per image) inside `async def _handle_chat_completion`, which
+*looks* like a textbook event-loop block. It was moved to a thread pool and A/B'd:
+
+| | unpatched | offloaded |
+|---|---:|---:|
+| stream's max inter-token gap while 8 images are admitted | 412.7 ms | 411.7 ms |
+| wall(8) | 1.301 s | 1.334 s |
+
+Identical. The 412 ms stall is GPU contention, not the event loop — the C++ engine steps on its
+own background thread, so blocking the loop never stalls it, and the CPU work was already
+overlapping. **The patch was written, measured, and thrown away**; it added a thread pool and an
+env var for nothing.
+
+**3. Batching the tower across images is worth algebraically zero.** The tower has no
+`cu_seqlens` (see `qwen3_vl_vit.py:175`), so N images are N full-attention calls. Fitting the
+35B tower's measured cost gives `T(s) = 6.53e-5·s² + 0.0812·s` — a per-window quadratic term
+and a per-patch linear one. Grouping k windows of s patches into one call:
+
+    k separate : k·(a·s² + b·s)  =  k·a·s² + b·(k·s)
+    1 batched  : k·a·s²          +  b·(k·s)      ← identical
+
+Neither term cares how the patches are grouped. Implementing windowed attention in the tower
+*and* the flash kernel would buy launch overhead and nothing else.
+
+**So the only lever on VL latency was ever making the tower itself cheaper**, which is what the
+tile sweep above did (−36.5%). That work is done, and this item is closed.
 
 ---
 
