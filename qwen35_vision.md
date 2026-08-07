@@ -94,15 +94,31 @@ Each is named at the place someone would trip over it, because each cost time to
   recurrence would run across the sequence boundary. Qwen3.5 is hybrid at both sizes. §5.5.1.
 * **VL requests never prefix-cache** — an image-bearing request never enters the radix tree, so
   it is safe by construction and reuses nothing. Text prompts on a VL build do cache. §5.2.
-* **`qwen2_5_vl` cannot run at all, and never could here.** It has no entry in `model.py`'s
-  `MODELS` — `git log -S` says it never has on this branch — so `convert_weight`, `gen_config`
-  and `compile` cannot target it; the directory is unreachable from every CLI path. And it is a
-  pure-attention VL model, so `require_mrope_positions_` is true for it while the *non-hybrid*
-  prefill and decode branches in `cpp/serve/model.cc` `ICHECK`-abort on exactly that predicate
-  (`6b52b73f` added those guards and says so). Its position plumbing has been fixed anyway
-  (`a17d734c`, three bugs including a decode delta that was a folded constant zero), because the
-  trap was worth defusing — but **fixing it changed nothing observable**, and a handoff entry
-  reading "needs a build first" was optimistic: there is nothing to build.
+* **`qwen2_5_vl` is not a VL model — it has no vision tower.** Its `get_default_spec` is
+  `embed / prefill / decode / batch_prefill / batch_decode / batch_verify`: **no `image_embed`**.
+  `Qwen25VLVisionTokenConfig` and `Qwen25VLVisionGridConfig` are config dataclasses, and the only
+  things read out of `vision_config` are `spatial_merge_size`, `temporal_patch_size` and
+  `tokens_per_second` — all of it for mRoPE position arithmetic. `python/mlc_llm/model/vision/`
+  holds `clip_vision.py` and `qwen3_vl_vit.py` and nothing else; there is no Qwen2.5-VL ViT in
+  the tree. So it is a **text-only LM carrying Qwen2.5-VL's position convention**, and it cannot
+  see an image.
+
+  Three further things sit on top of that, each of which would independently stop it: it has no
+  entry in `model.py`'s `MODELS` (`git log -S` says it never has), so no CLI path can target it;
+  the module has no loader for the checkpoint's 824 tensors; and it is pure-attention, so
+  `require_mrope_positions_` is true for it while the *non-hybrid* prefill and decode branches in
+  `cpp/serve/model.cc` `ICHECK`-abort on exactly that predicate (`6b52b73f` added those guards
+  and says so).
+
+  Its position plumbing was fixed anyway (`a17d734c`, three bugs including a decode delta that
+  was a folded constant zero) because the trap was worth defusing — but **it changed nothing
+  observable, and it cannot.** ⚠ A previous handoff priced reviving this as "a registration, two
+  threaded C++ branches, a checkpoint, a conversion and a compile". **That was wrong.** Making
+  Qwen2.5-VL work means writing its vision tower from scratch — window attention with
+  `fullatt_block_indexes`, its own merger and rotary, architecturally different from the Qwen3-VL
+  tower already here — plus Qwen2.5's `smart_resize` preprocessing, a loader, `image_embed` and
+  its C++ wiring, and a reference gate. That is the whole of what §2–§5 of this document
+  describes, for a second model family.
 
 ### What the latest session added
 
