@@ -396,28 +396,39 @@ class Qwen25VLLMHeadModel(nn.Module):
             logits = logits.astype("float32")
         return logits
 
-    def _set_mrope_delta(self, paged_kv_cache: PagedKVCache, deltas: Tensor):
-        setattr(paged_kv_cache, "_mrope_delta", deltas)
-        return deltas
-
-    def _get_mrope_delta(self, paged_kv_cache: PagedKVCache, batch: int) -> Tensor:
-        delta = getattr(paged_kv_cache, "_mrope_delta", None)
-        if delta is None:
-            delta = op.zeros((batch, 1), "int32")
-            setattr(paged_kv_cache, "_mrope_delta", delta)
-        return delta
+    # ── mRoPE delta plumbing ────────────────────────────────────────────────
+    # This used to stash the delta on the cache as a Python attribute in prefill and
+    # read it back in decode. That never worked: at export_tvm trace time prefill and
+    # decode are traced as separate functions with separate PagedKVCache wrappers, so
+    # the attribute never propagated and `_get_mrope_delta` fell through to its
+    # `op.zeros` branch *every* time. The traced IR showed it plainly —
+    # `add31 = broadcast_to5 + zeros1`, with a constant folded in where the delta
+    # belonged. So after an image, decode placed every token at its raw linear position
+    # with the image-induced delta dropped, at batch 1 as much as at batch 8. Pass
+    # `mrope_deltas` in explicitly, as qwen3_5_vl does.
 
     def _build_decode_position_ids(
         self,
         seq_len: int,
         paged_kv_cache: PagedKVCache,
         batch: int,
+        mrope_deltas: Tensor,
     ) -> Tensor:
-        base = paged_kv_cache.get_query_positions(seq_len)
-        base = op.reshape(base, (1, seq_len))
-        base = op.broadcast_to(base, (batch, seq_len))
-        delta = self._get_mrope_delta(paged_kv_cache, batch)
-        base = base + delta
+        """Rebuild rank-3 position_ids from ``cache.get_query_positions`` + delta.
+
+        For decode/verify each token sits at exactly one linear position, so the T/H/W
+        rows collapse to that single value plus the image-induced delta.
+
+        ``get_query_positions`` takes the **summed** query length over the batch, not the
+        per-sequence length — see its docstring, and `deepseek_v2`'s ``shape[0]*shape[1]``.
+        Asking for ``seq_len`` alone returned a `(1,)` tensor that was then broadcast
+        across the batch, which is wrong twice over: it throws inside the compiled
+        function the moment two sequences decode together, and even where it does not
+        throw it hands **sequence 0's position to every sequence**.
+        """
+        base = paged_kv_cache.get_query_positions(batch * seq_len)
+        base = op.reshape(base, (batch, seq_len))
+        base = base + mrope_deltas
         base = op.unsqueeze(base, dim=0)
         return op.broadcast_to(base, (3, batch, seq_len))
 
@@ -429,17 +440,19 @@ class Qwen25VLLMHeadModel(nn.Module):
         paged_kv_cache: PagedKVCache,
     ):
         op_ext.configure()
-        self._set_mrope_delta(paged_kv_cache, mrope_deltas)
+        # `mrope_deltas` is unused here — prefill is handed its positions outright. It
+        # stays in the signature because the runtime passes it positionally.
+        del mrope_deltas
         hidden_states = self.model(input_embed, position_ids, paged_kv_cache)
 
         hidden_states = index_last_token(hidden_states)
         logits = self._apply_lm_head(hidden_states)
         return logits, paged_kv_cache
 
-    def decode(self, input_embed: Tensor, paged_kv_cache: PagedKVCache):
+    def decode(self, input_embed: Tensor, mrope_deltas: Tensor, paged_kv_cache: PagedKVCache):
         op_ext.configure()
         b, s, _ = input_embed.shape
-        position_ids = self._build_decode_position_ids(s, paged_kv_cache, b)
+        position_ids = self._build_decode_position_ids(s, paged_kv_cache, b, mrope_deltas)
         hidden_states = self.model(input_embed, position_ids, paged_kv_cache)
         logits = self._apply_lm_head(hidden_states)
         return logits, paged_kv_cache
@@ -468,22 +481,26 @@ class Qwen25VLLMHeadModel(nn.Module):
         paged_kv_cache: PagedKVCache,
     ):
         op_ext.configure()
-        self._set_mrope_delta(paged_kv_cache, mrope_deltas)
+        del mrope_deltas  # see `prefill`
         hidden_states = self.model(input_embeds, position_ids, paged_kv_cache)
         if logit_positions is not None:
             hidden_states = op.take(hidden_states, logit_positions, axis=1)
         return self._apply_lm_head(hidden_states)
 
-    def batch_decode(self, input_embeds: Tensor, paged_kv_cache: PagedKVCache):
+    def batch_decode(
+        self, input_embeds: Tensor, mrope_deltas: Tensor, paged_kv_cache: PagedKVCache
+    ):
         op_ext.configure()
         b, s, _ = input_embeds.shape
-        position_ids = self._build_decode_position_ids(s, paged_kv_cache, b)
+        position_ids = self._build_decode_position_ids(s, paged_kv_cache, b, mrope_deltas)
         hidden_states = self.model(input_embeds, position_ids, paged_kv_cache)
         logits = self._apply_lm_head(hidden_states)
         return logits, paged_kv_cache
 
-    def batch_verify(self, input_embeds: Tensor, paged_kv_cache: PagedKVCache):
-        return self.batch_decode(input_embeds, paged_kv_cache)
+    def batch_verify(
+        self, input_embeds: Tensor, mrope_deltas: Tensor, paged_kv_cache: PagedKVCache
+    ):
+        return self.batch_decode(input_embeds, mrope_deltas, paged_kv_cache)
 
     def embed(self, input_ids: Tensor):
         if self.config.tensor_parallel_shards > 1:
@@ -537,6 +554,9 @@ class Qwen25VLLMHeadModel(nn.Module):
             },
             "decode": {
                 "input_embed": nn.spec.Tensor([1, 1, hidden], dtype),
+                # Right after the embeddings, because the runtime passes positionally:
+                # `embeddings, [mrope_deltas,] kv_cache, params` (cpp/serve/model.cc).
+                "mrope_deltas": nn.spec.Tensor([1, 1], "int32"),
                 "paged_kv_cache": nn.spec.Object(object_type=PagedKVCache),
                 "$": {"param_mode": "packed", "effect_mode": "none"},
             },
@@ -550,11 +570,13 @@ class Qwen25VLLMHeadModel(nn.Module):
             },
             "batch_decode": {
                 "input_embeds": nn.spec.Tensor(["batch_size", 1, hidden], dtype),
+                "mrope_deltas": nn.spec.Tensor(["batch_size", 1], "int32"),
                 "paged_kv_cache": nn.spec.Object(object_type=PagedKVCache),
                 "$": {"param_mode": "packed", "effect_mode": "none"},
             },
             "batch_verify": {
                 "input_embeds": nn.spec.Tensor(["batch_size", 1, hidden], dtype),
+                "mrope_deltas": nn.spec.Tensor(["batch_size", 1], "int32"),
                 "paged_kv_cache": nn.spec.Object(object_type=PagedKVCache),
                 "$": {"param_mode": "packed", "effect_mode": "none"},
             },
