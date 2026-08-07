@@ -305,6 +305,72 @@ def preprocess_video(
     )
 
 
+def video_timestamps(
+    frame_indices: "list[int]",
+    fps: float,
+    temporal_patch_size: int = 2,
+) -> "list[float]":
+    """Seconds label for each temporal patch. Mirrors ``Qwen3VLProcessor._calculate_timestamps``.
+
+    One label per patch, averaged over the frames in it, from the **source** frame indices
+    (so they reflect real time even though sampling dropped frames). An odd tail repeats
+    the last index, matching the last-frame padding `preprocess_video` applies to pixels.
+    """
+    if fps <= 0:
+        raise ValueError(f"fps must be positive, got {fps}")
+    indices = list(frame_indices)
+    if not indices:
+        raise ValueError("a video needs at least one frame index")
+    if len(indices) % temporal_patch_size != 0:
+        indices.extend(
+            indices[-1] for _ in range(temporal_patch_size - len(indices) % temporal_patch_size)
+        )
+    seconds = [idx / fps for idx in indices]
+    return [
+        (seconds[i] + seconds[i + temporal_patch_size - 1]) / 2
+        for i in range(0, len(seconds), temporal_patch_size)
+    ]
+
+
+def format_timestamp(seconds: float) -> str:
+    """HF's exact spelling — ``f"<{t:.1f} seconds>"``, tokenized as ordinary text."""
+    return f"<{seconds:.1f} seconds>"
+
+
+def split_temporal_blocks(pre: Qwen3VLPreprocOutput) -> "list[Qwen3VLPreprocOutput]":
+    """One clip -> one `Qwen3VLPreprocOutput` per temporal patch, each with ``grid_t == 1``.
+
+    This is what lets video reuse the image plumbing unchanged: Qwen3.5 wants ``grid_t``
+    separate vision blocks anyway, and the tower **already** treats them separately —
+    `get_vision_cu_seqlens` opens one attention window per temporal patch, so running a
+    clip in one pass is bit-identical to running its patches one at a time (measured: 0.0
+    difference on the 0.8B tower at ``grid_t = 3``). Each block therefore goes through
+    `ImageData` / `Model::ImageEmbed` exactly as an image does.
+
+    Split **after** `preprocess_video`, never by preprocessing patches individually: the
+    resize budget is a function of the total frame count, so a patch preprocessed alone
+    would be resized to a different grid than the same patch inside its clip.
+    """
+    grid_t, grid_h, grid_w = pre.image_grid_thw
+    per_block = grid_h * grid_w
+    blocks = []
+    for step in range(grid_t):
+        lo, hi = step * per_block, (step + 1) * per_block
+        blocks.append(
+            Qwen3VLPreprocOutput(
+                pixel_values=pre.pixel_values[lo:hi],
+                # pos_embeds / rotary are the same tile for every step (asserted in
+                # tests/multimodal/test_video_preproc_parity.py), so this slice is the
+                # block's own table rather than a coincidence.
+                pos_embeds=pre.pos_embeds[lo:hi],
+                rotary_cos=pre.rotary_cos[lo:hi],
+                rotary_sin=pre.rotary_sin[lo:hi],
+                image_grid_thw=(1, grid_h, grid_w),
+            )
+        )
+    return blocks
+
+
 def preprocess_image(
     rgb_image: np.ndarray,
     patch_size: int = 16,
