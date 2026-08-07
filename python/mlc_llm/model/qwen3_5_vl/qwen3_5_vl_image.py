@@ -305,6 +305,43 @@ def preprocess_video(
     )
 
 
+QWEN3_VL_VIDEO_FPS = 2.0
+QWEN3_VL_VIDEO_MIN_FRAMES = 4
+QWEN3_VL_VIDEO_MAX_FRAMES = 768
+
+
+def sample_frame_indices(
+    total_num_frames: int,
+    source_fps: float | None = None,
+    target_fps: float = QWEN3_VL_VIDEO_FPS,
+    num_frames: int | None = None,
+    min_frames: int = QWEN3_VL_VIDEO_MIN_FRAMES,
+    max_frames: int = QWEN3_VL_VIDEO_MAX_FRAMES,
+) -> "list[int]":
+    """Which source frames to keep. Mirrors ``Qwen3VLVideoProcessor.sample_frames``.
+
+    Returns indices into the *source* video, which is what `video_timestamps` needs — a
+    label has to say when a frame happened, not where it landed after sampling.
+
+    ``source_fps`` unknown falls back to 24, exactly as HF does (it warns and carries on;
+    the labels are then wrong in the same way HF's are, which is better than being wrong
+    differently). ``num_frames`` and ``target_fps`` are mutually exclusive, per HF.
+    """
+    if total_num_frames <= 0:
+        raise ValueError(f"total_num_frames must be positive, got {total_num_frames}")
+    if num_frames is not None and target_fps is not None and num_frames > 0:
+        # HF raises when both are passed explicitly; here target_fps has a default, so an
+        # explicit num_frames simply wins.
+        target = num_frames
+    elif target_fps is not None:
+        fps = source_fps if source_fps else 24.0
+        target = int(total_num_frames / fps * target_fps)
+        target = min(max(target, min_frames), max_frames, total_num_frames)
+    else:
+        target = min(max(total_num_frames, min_frames), max_frames)
+    return np.linspace(0, total_num_frames - 1, target).round().astype(int).tolist()
+
+
 def video_timestamps(
     frame_indices: "list[int]",
     fps: float,

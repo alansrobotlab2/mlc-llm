@@ -120,6 +120,28 @@ def _gen_vision_preproc_config(config: Path, mlc_chat_config: MLCChatConfig) -> 
                 vision_config[mlc_key],
             )
 
+    # Video carries a *separate* budget in its own file, and it is not the image one — the
+    # ceiling is 1.5x higher, the floor 16x lower, and it is spent on a t*h*w volume rather
+    # than an area. Stamped under distinct keys so a video request cannot silently pick up
+    # the image budget (or the reverse).
+    video_preprocessor_config = config.parent / "video_preprocessor_config.json"
+    if not video_preprocessor_config.exists():
+        logger.info("%s video preprocessor config: %s", NOT_FOUND, video_preprocessor_config)
+        return
+    with video_preprocessor_config.open("r", encoding="utf-8") as in_file:
+        video_size = json.load(in_file).get("size", {})
+    for mlc_key, hf_key in (
+        ("video_min_pixels", "shortest_edge"),
+        ("video_max_pixels", "longest_edge"),
+    ):
+        if hf_key in video_size:
+            vision_config[mlc_key] = int(video_size[hf_key])
+            logger.info(
+                "[video_preprocessor_config.json] Setting vision_config.%s: %s",
+                bold(mlc_key),
+                vision_config[mlc_key],
+            )
+
 
 def gen_config(
     config: Path,

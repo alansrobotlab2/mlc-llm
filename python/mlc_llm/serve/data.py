@@ -263,6 +263,88 @@ class ImageData(Data):
         )
 
     @staticmethod
+    def video_from_url(url, config: Dict) -> "List[Tuple[str, ImageData]]":  # noqa: UP006
+        """Expand a video into ``(timestamp_text, ImageData)`` — one pair per temporal patch.
+
+        Qwen3.5 does not have a video *block*: it emits a timestamp and a fresh
+        ``<|vision_start|>`` for every temporal patch (a pair of frames), so a clip is N
+        vision blocks interleaved with text. Those blocks are ordinary `ImageData` because
+        the tower treats them as such — `get_vision_cu_seqlens` opens one attention window
+        per patch, and running a clip in one pass is bit-identical to running its patches
+        separately (measured 0.0 on the 0.8B tower). Nothing about video reaches C++.
+
+        ``url`` is either a single URL naming a multi-frame file, or a list of per-frame
+        image URLs. Preprocessing happens once for the whole clip and is split afterwards:
+        the resize budget depends on the total frame count, so a patch preprocessed alone
+        would land on a different grid.
+        """
+        import numpy as np
+
+        from mlc_llm.model.qwen3_5_vl.qwen3_5_vl_image import (
+            QWEN3_VL_VIDEO_MAX_PIXELS,
+            QWEN3_VL_VIDEO_MIN_PIXELS,
+            format_timestamp,
+            preprocess_video,
+            sample_frame_indices,
+            split_temporal_blocks,
+            video_timestamps,
+        )
+
+        if config["model_type"] not in QWEN3_VL_MODEL_TYPES:
+            raise ValueError(
+                f"video input is only supported for {QWEN3_VL_MODEL_TYPES}, "
+                f"not {config['model_type']!r}"
+            )
+
+        all_frames, source_fps = _load_video_frames(url)
+        keep = sample_frame_indices(len(all_frames), source_fps=source_fps)
+        frames = np.stack([all_frames[i] for i in keep])
+
+        vision_cfg = config["model_config"]["vision_config"]
+        merge = int(vision_cfg["spatial_merge_size"])
+        tps = int(vision_cfg["temporal_patch_size"])
+        pre = preprocess_video(
+            frames,
+            pos_embed_weight=_load_qwen3_vl_pos_embed(config),
+            patch_size=int(vision_cfg["patch_size"]),
+            temporal_patch_size=tps,
+            spatial_merge_size=merge,
+            vision_hidden_size=int(vision_cfg["hidden_size"]),
+            vision_num_heads=int(vision_cfg["num_heads"]),
+            num_position_embeddings=int(vision_cfg.get("num_position_embeddings", 2304)),
+            # Video's own budget — not the image one. `gen_config` stamps these from
+            # `video_preprocessor_config.json`.
+            min_pixels=int(vision_cfg.get("video_min_pixels", QWEN3_VL_VIDEO_MIN_PIXELS)),
+            max_pixels=int(vision_cfg.get("video_max_pixels", QWEN3_VL_VIDEO_MAX_PIXELS)),
+        )
+
+        blocks = split_temporal_blocks(pre)
+        stamps = video_timestamps(keep, source_fps if source_fps else 24.0, tps)
+        if len(stamps) != len(blocks):  # pragma: no cover - both derive from the same count
+            raise AssertionError(
+                f"{len(stamps)} timestamps for {len(blocks)} temporal patches"
+            )
+
+        out: List[Tuple[str, ImageData]] = []  # noqa: UP006
+        for stamp, block in zip(stamps, blocks):
+            out.append(
+                (
+                    format_timestamp(stamp),
+                    ImageData(
+                        tvm.runtime.tensor(block.pixel_values),
+                        block.tokens_per_block(merge),
+                        aux=(
+                            tvm.runtime.tensor(block.pos_embeds),
+                            tvm.runtime.tensor(block.rotary_cos),
+                            tvm.runtime.tensor(block.rotary_sin),
+                        ),
+                        grid_thw=block.image_grid_thw,
+                    ),
+                )
+            )
+        return out
+
+    @staticmethod
     def get_embed_size(config: Dict) -> int:  # noqa: UP006
         """Get the image embedding size from the model config file."""
         image_size = config["model_config"]["vision_config"]["image_size"]
@@ -275,6 +357,74 @@ class ImageData(Data):
         """Get the image input size from the model config file."""
         image_size = config["model_config"]["vision_config"]["image_size"]
         return image_size
+
+
+def _open_url_bytes(url: str) -> bytes:
+    """Bytes behind a `data:` or `http(s)` URL — the same two forms images accept."""
+    import base64
+    from io import BytesIO
+
+    import requests
+
+    if url.startswith("data:"):
+        return base64.b64decode(url.split(",", 1)[1])
+    if url.startswith("http"):
+        return BytesIO(requests.get(url, timeout=10).content).getvalue()
+    raise ValueError(f"Unsupported video URL format: {url}")
+
+
+def _load_video_frames(url) -> "Tuple[List, Optional[float]]":  # noqa: UP006,UP037
+    """Decode a video into ``(frames, source_fps)``, frames as ``(H, W, 3)`` uint8 arrays.
+
+    Three input forms, none of which needs a container decoder:
+
+    * a **list** of image URLs — pre-sampled frames, the form HF also accepts. No fps is
+      knowable, so timestamps fall back to HF's 24.
+    * a **multi-frame image** (animated GIF / WebP / APNG) — PIL iterates these natively,
+      and the per-frame ``duration`` gives a real fps.
+    * a single still image — one frame, which is legal and becomes one temporal patch.
+
+    A real container (mp4/mkv/webm) needs PyAV or decord, and neither is installed here,
+    so that raises with the install line rather than failing inside PIL. Deliberately not
+    a silent fallback: decoding half a video and captioning it would be worse than an
+    error.
+    """
+    from io import BytesIO
+
+    import numpy as np
+    from PIL import Image, ImageSequence
+
+    if isinstance(url, (list, tuple)):
+        frames = []
+        for item in url:
+            frames.append(
+                np.asarray(
+                    Image.open(BytesIO(_open_url_bytes(item))).convert("RGB"), dtype=np.uint8
+                )
+            )
+        if not frames:
+            raise ValueError("a video needs at least one frame")
+        return frames, None
+
+    raw = _open_url_bytes(url)
+    try:
+        image = Image.open(BytesIO(raw))
+    except Exception as exc:  # noqa: BLE001 - PIL raises several unrelated types
+        raise ValueError(
+            "Could not decode this video. PIL handles animated GIF/WebP/APNG and a list "
+            "of per-frame image URLs; a real container (mp4/mkv/webm) needs a decoder "
+            "that is not installed — `pip install av` — and no fallback is attempted so "
+            "a partial decode cannot be mistaken for the whole clip."
+        ) from exc
+
+    frames = [
+        np.asarray(frame.convert("RGB"), dtype=np.uint8)
+        for frame in ImageSequence.Iterator(image)
+    ]
+    # `duration` is per-frame milliseconds on animated formats; absent on a still.
+    duration_ms = image.info.get("duration")
+    source_fps = 1000.0 / duration_ms if duration_ms else None
+    return frames, source_fps
 
 
 @dataclass

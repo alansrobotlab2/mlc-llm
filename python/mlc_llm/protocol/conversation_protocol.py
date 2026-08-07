@@ -201,6 +201,21 @@ class Conversation(BaseModel):
                     message_list.append(data.ImageData.from_url(image_url, config))
                     if self.image_suffix != "":
                         message_list.append(self.image_suffix)
+                elif item["type"] == "video_url":
+                    # Qwen's own content type — not in the OpenAI schema, which is why it
+                    # is spelled the way Qwen spells it. A clip is not one block: the
+                    # model wants a timestamp and a fresh <|vision_start|> per temporal
+                    # patch, so this expands to N bracketed images interleaved with text.
+                    # The brackets are the *image* ones on purpose; HF uses the same pair.
+                    assert config is not None, "Model config is required"
+                    video_url = _get_url_from_item(item, key="video_url")
+                    for stamp, frames in data.ImageData.video_from_url(video_url, config):
+                        message_list.append(stamp)
+                        if self.image_prefix != "":
+                            message_list.append(self.image_prefix)
+                        message_list.append(frames)
+                        if self.image_suffix != "":
+                            message_list.append(self.image_suffix)
                 else:
                     raise ValueError(f"Unsupported content type: {item['type']}")
 
@@ -219,22 +234,27 @@ class Conversation(BaseModel):
         return prompt
 
 
-def _get_url_from_item(item: Dict) -> str:  # noqa: UP006
-    image_url: str
-    assert "image_url" in item, "Content item should have an image_url field"
-    if isinstance(item["image_url"], str):
-        image_url = item["image_url"]
-    elif isinstance(item["image_url"], dict):
-        assert "url" in item["image_url"], (
-            "Content image_url item should be a string or a dict with a url field"
-        )
-        image_url = item["image_url"]["url"]
-    else:
-        raise ValueError(
-            "Content image_url item type not supported. "
-            "Should be a string or a dict with a url field."
-        )
-    return image_url
+def _get_url_from_item(item: Dict, key: str = "image_url"):  # noqa: UP006
+    """The URL out of an `image_url` / `video_url` content item.
+
+    Accepts the bare string and the `{"url": ...}` object. For video the value may also be
+    a **list** of per-frame image URLs, which is how a clip is supplied without a
+    container decoder — it is passed through untouched for `_load_video_frames` to expand.
+    """
+    assert key in item, f"Content item should have a {key} field"
+    value = item[key]
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        if key != "video_url":
+            raise ValueError(f"A list of URLs is only supported for video_url, not {key}.")
+        return list(value)
+    if isinstance(value, dict):
+        assert "url" in value, f"Content {key} item should be a string or a dict with a url field"
+        return value["url"]
+    raise ValueError(
+        f"Content {key} item type not supported. Should be a string or a dict with a url field."
+    )
 
 
 def _strip_reasoning_in_history(
