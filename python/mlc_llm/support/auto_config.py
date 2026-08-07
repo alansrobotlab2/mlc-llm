@@ -135,7 +135,8 @@ def detect_model_type(model_type: str, config: Path) -> "Model":
 
     from mlc_llm.model import MODELS
 
-    if model_type == "auto":
+    autodetected = model_type == "auto"
+    if autodetected:
         with open(config, encoding="utf-8") as config_file:
             cfg = json.load(config_file)
         if "model_type" not in cfg and (
@@ -151,7 +152,55 @@ def detect_model_type(model_type: str, config: Path) -> "Model":
     logger.info("%s model type: %s. Use `--model-type` to override.", FOUND, bold(model_type))
     if model_type not in MODELS:
         raise ValueError(f"Unknown model type: {model_type}. Available ones: {list(MODELS.keys())}")
+    if autodetected:
+        _warn_if_vision_dropped(model_type, config)
     return MODELS[model_type]
+
+
+#: Model types a VL `config.json` names for itself, mapped to the type that actually
+#: keeps the vision tower. Only consulted when the type was auto-detected.
+_VISION_VARIANT = {
+    "qwen3_5": "qwen3_5_vl",
+    "qwen3_5_moe": "qwen3_5_moe_vl",
+}
+
+
+def _warn_if_vision_dropped(model_type: str, config: Path) -> None:
+    """Say something when auto-detection is about to silently discard a vision tower.
+
+    Qwen3.5/3.6 VL checkpoints declare `"model_type": "qwen3_5"` / `"qwen3_5_moe"` in
+    their own `config.json` even though they carry a `vision_config` — the multimodal
+    variant has no distinct name upstream. `--model-type auto` therefore resolves to the
+    text-only model and drops every `model.visual.*` tensor, with no error: the loader
+    simply never asks for them, and you get a model that reads text and cannot see.
+
+    That is not hypothetical. It is how the 35B was first compiled here, dropping 333
+    tensors, and it went unnoticed until the tower was gated. Warn rather than override,
+    because text-only is a legitimate thing to want from a VL checkpoint (it is what
+    `qwen3_5_moe_text` exists for) — but it should be a choice, not a default nobody saw.
+    Only reached when the type was auto-detected: someone who passed `--model-type` has
+    already chosen, and does not need telling.
+    """
+    vision_type = _VISION_VARIANT.get(model_type)
+    if vision_type is None:
+        return
+    try:
+        with open(config, encoding="utf-8") as config_file:
+            cfg = json.load(config_file)
+    except (OSError, json.JSONDecodeError):  # pragma: no cover - warning path only
+        return
+    if not cfg.get("vision_config") and not cfg.get("model_config", {}).get("vision_config"):
+        return
+    logger.warning(
+        "This checkpoint carries a %s, but its config.json names the text-only model type %s, "
+        "so every `model.visual.*` tensor will be DROPPED and the compiled model will not see "
+        "images. Pass `--model-type %s` to keep the vision tower, or %s to choose text-only "
+        "deliberately.",
+        bold("vision_config"),
+        bold(model_type),
+        bold(vision_type),
+        bold(model_type + "_text"),
+    )
 
 
 def detect_quantization(quantization_arg: str, config: Path) -> "Quantization":

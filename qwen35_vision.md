@@ -71,7 +71,7 @@ worth reading before touching anything are the design constraints below and §6'
 
 | | | cost |
 |---|---|---|
-| — | **The queue is empty.** Every item is closed: the video container decoder (§5.6), the flash tile and with it *all* remaining VL perf (§5.7), the `qwen2_5_vl` module (deleted outright), the diag collection error, and the `video_min_pixels`/`video_max_pixels` config stamp — both shipped configs now carry them, verified as a byte-level no-op against the built-in fallbacks | — |
+| — | **The queue is empty.** ⚠ One thing to know before converting *any other* Qwen3.5/3.6 VL checkpoint: their `config.json` names a **text-only** model type (`qwen3_5` / `qwen3_5_moe`) while carrying a `vision_config`, so `--model-type auto` drops every `model.visual.*` tensor. That is how the 35B was first compiled here, losing 333 tensors silently. `detect_model_type` now **warns and names the override**; always pass `--model-type qwen3_5_vl` / `qwen3_5_moe_vl` explicitly. Every item is closed: the video container decoder (§5.6), the flash tile and with it *all* remaining VL perf (§5.7), the `qwen2_5_vl` module (deleted outright), the diag collection error, and the `video_min_pixels`/`video_max_pixels` config stamp — both shipped configs now carry them, verified as a byte-level no-op against the built-in fallbacks | — |
 
 **Do not go looking for a latency win.** §5.7 closes concurrent VL ttft with measurements: 94% of
 wall clock at concurrency 8 is already GPU time, prefill scales exactly linearly, offloading
