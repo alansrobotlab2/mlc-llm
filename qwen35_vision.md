@@ -1,6 +1,6 @@
 # Vision for Qwen3.6-35B-A3B in MLC-LLM — status and handoff
 
-**Branch:** `qwen3_5` · **Session:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`HEAD` (16)
+**Branch:** `qwen3_5` · **Sessions:** 2026-08-03 → 2026-08-06 · **Commits:** `8806349a`..`HEAD` (22)
 **Companion docs:** [workplan-cuda-13.md](workplan-cuda-13.md) §24–§24.9 (measurements and traps),
 [.claude/plans/phase10-vision-input.md](.claude/plans/phase10-vision-input.md) (original design, R-numbers)
 
@@ -51,43 +51,53 @@ is a video container decoder, which is a dependency decision (§5.6).
 
 ## 1.5 Start here in a fresh session
 
-**Both items that were outstanding are now closed.** One of them closed by being *disproved*
-rather than done — read §5.5.2 before planning any concurrency work on the 35B.
+**There is no known correctness gap left.** Images and video both work, both are gated against
+HF, and every remaining item is discretionary. If you are picking this up cold, the two things
+worth reading before touching anything are the design constraints below and §6's traps.
 
-**1. The 35B VL lib is rebuilt — and the rebuild does not buy concurrency.** `lib_vl_batchfix.so`
-exists and carries the `_build_decode_position_ids` fix. But the premise this item was written on
-was wrong: the 35B could never have served concurrent requests, because `batch_decode` is
-compiled with **batch pinned to a literal 1** so the MoE block's `if num_tokens == 1:` resolves
-statically into `dequantize_gemv` — a deliberate 51× win at b=1
-([qwen3_5_moe_vl_model.py:571](python/mlc_llm/model/qwen3_5_moe_vl/qwen3_5_moe_vl_model.py#L571)).
-At `max_num_sequence=2` the engine still dies on its background thread, now with a different
-error, and `_build_decode_position_ids` is not reachable as the cause. Full account in §5.5.2.
+### Nothing here is blocked. What you might do next, in the order I would
 
-**Serve the 35B at `max_num_sequence=1` — permanently, not "until the rebuild lands."** Lifting
-it is a perf trade someone has to choose to make, not a bug to fix.
+| | | cost |
+|---|---|---|
+| 1 | **A video container decoder**, if mp4 input matters. `pip install av` (or decord) into `_load_video_frames`'s single extension point — GIF/WebP/APNG and frame lists already work without it. A dependency decision, not a design one | small |
+| 2 | **Perf** (§5.7). The concrete lever is §5.5.1's finding: concurrent VL ttft is **additive**, because prefill is one sequence per step *and* the tower does not overlap across requests. The tower is ~60% of a position on the 0.8B (§3) | open-ended |
+| 3 | **`qwen2_5_vl_model.py:416`** carries the same latent `get_query_positions` bug §5.5 fixed. Still deliberately untouched: there is no built qwen2.5-VL artifact here to test against, so it would be an unverifiable change to another model | needs a build first |
+| — | `tests/multimodal/test_vit_parity_diag.py` errors at **collection** on a `reference_outputs_vl.pt` that no longer exists (the cache is `_vl5`). Pre-existing since `f667b07e`; it takes the whole directory down without `--ignore` | one line, unverifiable here |
 
-**2. A numerical gate at batch > 1 now exists and passes** — `--batch N` in
-`vl_engine_parity_gate.py`, with gate D on the batched decode path (§5.5.1). On the 0.8B every
-free-running trajectory at a *verified* decode batch of 3 is byte-identical to its batch-1
-control, and teacher-forced agreement is unchanged at 182/184. §5.4's suspected
-"deterministic in batch size" flip **did not reproduce** — 30/30 concurrent answers matched
-their batch-1 baselines. What that leaves open is written down in §5.5.1 rather than closed.
+### Three things that look like gaps and are design constraints
 
-**3. Video: positions and preprocessing are both done and gated against HF** (§5.6), and that
-section's previous wording pointed the wrong way. Qwen3.5 splits a clip into one `t == 1` block
-**per temporal patch** (a frame *pair*) with a timestamp before each; it does not use Qwen2.5-VL's
-`[T, h, w]` + `second_per_grid_ts` convention, which is what `mrope.py`'s temporal branch
-implements and which is dead code for this family. Video also has its own volume-based resize
-rule and its own pixel budget. Both now match HF exactly, on the host, with no GPU and no video
-file. **Video is done.** It runs end to end, and against an HF reference built with a clip it scores
-**29/29 teacher-forced with free-running reproducing the trajectory completely**, on prompts of
-2 vision blocks each. None of it needed an engine change: the tower is per-patch independent
-(measured 0.0), so a clip is just N `ImageData` plus timestamp text. **What remains is a
-container decoder if mp4 input is wanted — a dependency decision, not a design one.**
+Each is named at the place someone would trip over it, because each cost time to rediscover:
 
-That work also turned up a live bug in the shipped **image** path: we were calling torchvision
-v1's `resize` where HF binds v2, which are different resamplers (trap 23). Image `pixel_values`
-against HF went 8.09e-3 → **2.43e-4**; no generated token changed, and every gate still passes.
+* **The 35B cannot decode at batch > 1** — `batch_decode` is compiled with batch pinned to a
+  literal `1` so the MoE block's `if num_tokens == 1:` folds into `dequantize_gemv`, a deliberate
+  51× win at b=1. Serve it at `max_num_sequence=1` **permanently**; lifting it is a perf trade,
+  not a repair. §5.5.2. A previous handoff claimed a rebuild would fix this and it cost a
+  14-minute recompile to disprove — **grep the spec for `_decode(1, 1)` before rebuilding.**
+* **Batched prefill cannot happen at all** — an RNN state caps the prefill batch at one sequence,
+  because `batch_prefill` concatenates the batch into one `(1, total_len, h)` row and the GDN
+  recurrence would run across the sequence boundary. Qwen3.5 is hybrid at both sizes. §5.5.1.
+* **VL requests never prefix-cache** — an image-bearing request never enters the radix tree, so
+  it is safe by construction and reuses nothing. Text prompts on a VL build do cache. §5.2.
+
+### What this session added
+
+Positions, preprocessing, prompt assembly, the `video_url` surface, an end-to-end run, and
+token-level parity for **video**; a batch > 1 numerical gate for images; the 35B rebuild; and two
+live bugs found along the way.
+
+| | |
+|---|---|
+| video parity | **29/29 teacher-forced**, free-running reproduces the reference completely, on 2-block prompts (§5.6) |
+| batch > 1, images | 182/184 teacher-forced and **5/5 trajectories byte-identical** to batch 1, at a *verified* decode batch of 3 (§5.5.1) |
+| 35B | rebuilt as `lib_vl_batchfix.so`; found batch-1 by design (§5.5.2) |
+| **bug found** | torchvision **v1 vs v2** `resize` are different resamplers and HF binds v2. Image `pixel_values` vs HF went `8.09e-3` → **`2.43e-4`**; the gate's 1e-2 tolerance had been absorbing it. Trap 23 |
+| **bug found** | the engine gate's docs claimed the radix cache carried teacher-forced requests; B4 had disproved that and never updated it |
+| **claim withdrawn** | §5.4's "deterministic in batch size" flip did not reproduce — 30/30 concurrent answers matched their batch-1 baselines. Intermittent and **unexplained**; the observations stand, the conclusion does not |
+
+Two smaller things worth knowing before re-running anything: the video reference cache is built
+with **4 frames on purpose** (8 is a `(4, 42, 44)` grid and OOM-kills the HF reference silently),
+and `vl_serve_http_gate.py` **fails on a cold server** for reasons unrelated to what it tests
+(trap 21) — run it twice and read the second result.
 
 ### Which artifacts are current
 
@@ -97,7 +107,10 @@ against HF went 8.09e-3 → **2.43e-4**; no generated token changed, and every g
 | `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_batchfix.so` | **the 35B VL** | carries the `_build_decode_position_ids` fix. 22007.94 MB with a 4K KV cache, i.e. identical to `lib_vl.so` — as an otherwise-unchanged build should be. Still **batch-1 only** (§5.5.2), so the fix it carries is not reachable on this model |
 | `dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so` | the previous 35B VL | pre-fix; kept for A/B. Behaves identically in practice, since neither lib can decode at batch > 1 |
 | `dist/qwen3_5-0.8B-q0f16/lib.so` | text-only 0.8B | the concurrency control that isolated §5.5 |
-| both `mlc-chat-config.json` | regenerated on `qwen3_5_vl` | + `min_pixels`/`max_pixels`; diff vs the old ones is exactly that, so the libs are unaffected |
+| both `mlc-chat-config.json` | regenerated on `qwen3_5_vl` | + `min_pixels`/`max_pixels`; diff vs the old ones is exactly that, so the libs are unaffected. ⚠ **neither carries `video_min_pixels`/`video_max_pixels` yet** — `gen_config` now stamps them, but these configs predate that, so the video path falls back to the correct built-in constants. Re-run `gen_config` to have them in the file |
+| `reference_outputs_vl5.pt` | the **image** reference | 5 prompts, one vision block each |
+| `reference_outputs_vl_video.pt` | the **video** reference | 3 prompts, **2 vision blocks each** — the only reference with multi-block prompts. 4-frame panning clip, 14 MB |
+| `reference_outputs_vl5_35b.pt` | the 35B image reference | built from the fp8 release |
 
 ---
 
@@ -153,6 +166,21 @@ MLC_MOE_GEMM_V2=1 python -m mlc_llm compile \
 
 ### Run the gates
 
+**The 60-second sweep first** — everything that needs no GPU and no weights. If this is green the
+tree is healthy; if it is not, nothing below will make sense.
+
+```bash
+source .envrc.local     # nothing is on PATH without it
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/multimodal tests/python/op/test_mrope.py \
+  tests/python/conversation_template/test_qwen3_5_vl_template.py -q \
+  --ignore=tests/multimodal/test_vit_parity_diag.py     # 92 passed
+python scripts/vl_engine_parity_gate.py --positions-only                          # gate A, images
+python scripts/vl_engine_parity_gate.py --cache reference_outputs_vl_video.pt --positions-only
+python scripts/vl_video_gate.py --prompt-only                                     # video, CPU half
+```
+
+Everything else, by what it proves:
+
 ```bash
 # vision tower vs HF, ~4 GB, no model compile         (0.8B is the known-good control)
 python scripts/vit_tower_parity.py --config 35B
@@ -173,8 +201,8 @@ python scripts/vl_serve_http_gate.py      --url http://127.0.0.1:8003 --max-side
 #   (trap 21). The 35B must be served at max_num_sequence=1 with --concurrency 1 (§5.5.2).
 
 # what the radix cache does with an image                      (B4, §5.2 — needs the 35B)
-python scripts/vl_prefix_cache_probe.py \
-  --model-dir dist/qwen3_6-35B-A3B-vl-q4f16_1 --lib dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl.so
+python scripts/vl_prefix_cache_probe.py --model-dir dist/qwen3_6-35B-A3B-vl-q4f16_1 \
+  --lib dist/qwen3_6-35B-A3B-vl-q4f16_1/lib_vl_batchfix.so
 
 # the ENGINE's own positions + teacher-forced agreement       (THE gate for serving, §5.4)
 python scripts/vl_engine_parity_gate.py --positions-only      # gate A alone, no GPU, instant
@@ -1090,4 +1118,12 @@ tvm_ffi's `Object` uses `__slots__` — so *every* Python-side `ImageData` const
 | `eb8afb17` | B4 — images never enter the radix tree, so the delta-keying bug cannot occur; gate 6's caching claim corrected |
 | `9548560c` | gate 7 — HTTP serving works; **found and fixed a concurrency wedge**; 0.8B VL rebuilt as `lib_vl4.so` |
 | `aa45555e` | docs — handoff: §1.5 start-here, §5.5 the wedge, current-artifact table, traps 19–21 |
-| *HEAD* | gate D — **batch > 1 is numerically gated** on the 0.8B; the 35B rebuilt and found **batch-1 by design**; §5.4's batch-dependent flip withdrawn as unreproduced; traps 21–22 |
+| `1b634c57` | gate D — **batch > 1 is numerically gated** on the 0.8B; the 35B rebuilt and found **batch-1 by design**; §5.4's batch-dependent flip withdrawn as unreproduced; traps 21–22 |
+| `169bce50` | video mRoPE is **already exact** — §5.6 was pointing at the wrong convention (Qwen2.5 vs Qwen3.5 video) |
+| `a3c0a180` | video **preprocessing** matches HF — and caught the torchvision v1/v2 resampler bug on the shipped image path (trap 23) |
+| `d62dadc7` | video **prompt assembly** — and a clip needs no engine change: the tower is per-patch independent (measured 0.0) |
+| `f2422c0b` | a **`video_url` request** renders the real layout; no container decoder required |
+| `3a2761f4` | a video **runs end to end**, through the tower and the LM |
+| `03b4ed66` | video **token parity: 29/29**, free-running reproduces the reference exactly |
+| `47f10dcb` | batched prefill closes as **impossible by construction** (RNN state caps it at one sequence) |
+| *HEAD* | docs — this handoff rewritten for a cold start |
