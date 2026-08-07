@@ -106,7 +106,7 @@ The whole of §1.5's old work queue, and the perf item turned out to be one cons
 
 | | |
 |---|---|
-| **35B tower −36.5%** | 976.97 → 620.02 ms. Flash attention now runs at head_dim 72; `TX` was the lever the original six-way sweep never varied (§5.7) |
+| **35B tower −36.5%** | 976.97 → 620.02 ms. Flash attention now runs at head_dim 72; `TX` was the lever the original six-way sweep never varied (§5.7). Rebuilt as `lib_vl_flash72.so` and A/B'd: teacher-forced agreement unchanged at 238/250 (§3) |
 | **claim retired** | static shape specialization is *not* worth 34% on the 35B. That was the 406 MB score tensor flash never materializes; on top of flash it is 4.7%, back in line with §20.8 (§3) |
 | **mp4 decodes** | via PyAV, decoding only the frames sampling keeps rather than the whole clip — a long clip never lands on the heap (§5.6) |
 | **finding** | `qwen2_5_vl` is unreachable code, not a latently buggy model: no `MODELS` entry, and the C++ non-hybrid paths `ICHECK`-abort for it. Its three position bugs are fixed anyway; fixing them changed nothing observable |
@@ -332,6 +332,22 @@ finding, and they cost the dynamic resolution the tower exists for. Flash alone 
 beats static-shapes-without-flash (645.5) while staying symbolic.
 
 Expect 35B VL ttft ≈ **620 ms embed + prefill**, down from 979.
+
+The 35B was rebuilt on this kernel as `lib_vl_flash72.so` (22007.94 MB with a 4K KV cache, i.e.
+identical to the previous builds, as an otherwise-unchanged build should be) and A/B'd against
+the pre-flash lib **in the same session**, because this gate moves run to run:
+
+| 35B teacher-forced | agreement | near-tie | wide-margin |
+|---|---:|---:|---:|
+| `lib_vl_batchfix.so`, pre-flash | 238/250 | 8 | 4 |
+| `lib_vl_flash72.so`, flash | 238/250 | 9 | 3 |
+
+Identical agreement, with one token crossing the τ=2.0 line in flash's favour — movement at the
+noise level of a 4-bit model, not a change in behaviour. Note that §4's recorded **237/250 with
+5 wide-margin does not reproduce today even on the pre-flash lib**, so treat that row as one
+sample rather than a fixed number. The gate still reads FAIL, exactly as it did before: the
+35B's flips are 4-bit rare-word recall (`8ce281ab`), and the unquantized 0.8B control is what
+proves the implementation.
 
 ---
 
