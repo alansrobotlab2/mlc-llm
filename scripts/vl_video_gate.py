@@ -43,7 +43,7 @@ import numpy as np
 from PIL import Image
 
 DEFAULT_MODEL_DIR = "dist/qwen3_5-0.8B-vl-q0f16"
-DEFAULT_LIB = "dist/qwen3_5-0.8B-vl-q0f16/lib_vl4.so"
+DEFAULT_LIB = "dist/qwen3_5-0.8B-vl-q0f16/lib_vl5.so"
 DEFAULT_IMAGE = "tests/multimodal/cat.jpeg"
 DEFAULT_QUERY = "Describe what happens in this video in one short sentence."
 

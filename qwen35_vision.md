@@ -954,7 +954,16 @@ it PASSes, reading both subject and motion (*"a tabby cat … walking or trottin
 
 #### End to end — ✅ **a video runs through the tower and the LM**
 
-`scripts/vl_video_gate.py`, four checks, cheapest first:
+`scripts/vl_video_gate.py`, four checks, cheapest first. **Run on the 35B as well as the 0.8B**
+— every video result before that was measured on the 0.8B only, which left the model this
+document is actually about uncovered for video:
+
+| 35B, `lib_vl_flash72.so`, 4-frame clip | |
+|---|---|
+| gif container | **PASS**, all four checks. *"a small, fluffy wild cat, specifically a Pallas's cat … walking or pacing"* — subject and motion both read |
+| mp4 container (PyAV) | **PASS**, all four. Check 1 still exact at `0.000e+00`, check 2 identical at 924 slots / 2 blocks |
+
+The 0.8B numbers below are unchanged:
 
 | | |
 |---|---|
