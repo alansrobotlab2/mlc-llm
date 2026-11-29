@@ -5,6 +5,10 @@
 #include "prefix_cache.h"
 
 #include <tvm/ffi/function.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <string>
 #include <tvm/runtime/nvtx.h>
 
 namespace mlc {
@@ -32,6 +36,14 @@ class PrefixCacheImpl : public PrefixCacheObj {
         max_num_recycling_seqs_(max_num_recycling_seqs),
         remove_callback_(std::move(remove_callback)),
         can_rollback_callback_(std::move(can_rollback_callback)) {
+    // MLC_PREFIX_CACHE_FORK_RECYCLED=1: continue a recycled sequence by forking it rather
+    // than extending it in place. In-place reuse destroys the parent, so a request that is
+    // aborted mid-stream (a voice barge-in) takes the whole conversation's cache with it and
+    // the next turn falls back to the pinned system prompt. A fork leaves the parent
+    // recycled until the child finishes and replaces it. Costs one extra live sequence slot.
+    if (const char* env = std::getenv("MLC_PREFIX_CACHE_FORK_RECYCLED")) {
+      fork_recycled_ = std::string(env) == "1";
+    }
     recycling_seq_lrus_.clear();
     reversed_recycling_seq_lrus_.clear();
     seq_states_.clear();
@@ -101,7 +113,8 @@ class PrefixCacheImpl : public PrefixCacheObj {
           }
         }
       }
-      if (shortest_recycling_seq_id != -1 && matched_offset > shortest_recycling_seq_length * 0.9) {
+      if (!fork_recycled_ && shortest_recycling_seq_id != -1 &&
+          matched_offset > shortest_recycling_seq_length * 0.9) {
         // For hybrid (GDN) models the trailing-tail rollback also touches the rnn_state,
         // which has a hard ring-buffer ceiling. Skip the reuse if the engine cannot
         // recover the tail; we'll fall through to either forking another candidate or
@@ -145,6 +158,35 @@ class PrefixCacheImpl : public PrefixCacheObj {
         if (matched_offset > longest_forking_offset) {
           longest_forking_offset = matched_offset;
           longest_forking_seq_id = matched_seq_id;
+        }
+      }
+      if (longest_forking_offset == 0 && can_rollback_callback_ != nullptr) {
+        // Hybrid fallback. `MatchPrefix` returns only the sequences that share the *longest*
+        // common prefix, and on a hybrid model every one of them can be unusable: a parent can
+        // only be forked within its rnn_state ring of its own end. When that happens a
+        // sequence with a shorter match but a feasible rollback — typically a pinned system
+        // prompt, shadowed by a longer recycled turn — is still far better than a cold
+        // prefill, but it is not in `matched_seqs`. Score every sequence by its own common
+        // prefix with the request and fork the longest feasible one.
+        for (const auto& [cand_seq_id, cand_state] : seq_states_) {
+          if (cand_seq_id == seq_id || seq_sliding_window_infos_.at(cand_seq_id).first != -1) {
+            continue;
+          }
+          IntTuple cand_tokens = radix_tree_->GetSequence(cand_seq_id);
+          size_t lcp = 0;
+          size_t limit = std::min(static_cast<size_t>(cand_tokens.size()), tokens.size());
+          while (lcp < limit && cand_tokens[lcp] == tokens[lcp]) {
+            ++lcp;
+          }
+          if (lcp <= longest_forking_offset) {
+            continue;
+          }
+          if (!can_rollback_callback_(cand_seq_id,
+                                      static_cast<int64_t>(cand_tokens.size() - lcp))) {
+            continue;
+          }
+          longest_forking_offset = lcp;
+          longest_forking_seq_id = cand_seq_id;
         }
       }
       if (longest_forking_offset > 0) {
@@ -339,6 +381,8 @@ class PrefixCacheImpl : public PrefixCacheObj {
    * cache.
    */
   int max_num_recycling_seqs_ = -1;
+  /*! \brief Fork a matching recycled sequence instead of reusing it in place. */
+  bool fork_recycled_ = false;
   /*!
    * \brief The LRU counter.
    */

@@ -6281,3 +6281,71 @@ instrument for the 0.8B (short answers, 184/184) and the wrong one here.
 > As of `6b52b73f`, **B3 (mRoPE through the engine) is done and the 0.8B VL serves an image**
 > (`scripts/vl_serve_smoke.py`). What remains: B5 chat template → gate 6's numerical half →
 > B4 radix delta-keying → the 35B serving gate → video.
+
+---
+
+## 25. Session 2026-11-28 — the deployment's bottleneck was the prefix cache, not a kernel
+
+**Nothing in this section is committed.** Engine change in `cpp/serve/prefix_cache.cc`; agent-side
+changes (default off) in `~/alfiebot_ws/src/alfie_agent` and `alfie_llm`.
+
+### 25.1 What the deployment does
+
+The 35B's real workload is the alfiebot voice agent, not pp512/tg512. 816 logged generations
+(2026-07-28 → 2026-11-28): prompt p10/50/90 ≈ 1113/1592/2055 (chars/4), output 8/23/67, and
+generation time tracks prompt size at ~1 ms per prompt token. `scripts/agent_replay_bench.py` replays
+that pattern (pin, episode memory, tool loop, barge-in, end-of-episode summarize) on one engine.
+
+### 25.2 The defect
+
+On a hybrid model a cached sequence can only be forked/reused within `max_history` tokens of its end.
+`RadixTree::MatchPrefix` returns only the sequences sharing the *longest* common prefix, so when a
+recycled turn matched further than the pin but could not be rolled back, `InsertSequence` went to
+`AddSequence` — a cold full prefill — instead of falling back to the pin. That is the "slow reuse
+path" that made the deployment set `prefix_cache_max_num_recycling_seqs=0`, which in turn forced
+every generation to re-prefill everything past the pinned base prompt.
+
+Fix: when no longest-match candidate is feasible, score every sequence by its own common prefix and
+fork the longest feasible one. Plus `MLC_PREFIX_CACHE_FORK_RECYCLED=1` (opt-in): continue a recycled
+sequence by forking it rather than extending it in place, so an aborted request does not destroy the
+conversation's cache. Needs `max_num_sequence + recycling_seqs >= 3` (pin + parent + child).
+
+### 25.3 Measured (35B, `lib.so`, 14 generations over two episodes, idle GPU)
+
+| leg | tokens prefilled | ttft mean | ttft median | ttft max | wall / generation |
+|---|---:|---:|---:|---:|---:|
+| shipping: `recycling=0`, agent history | 7305 | 644 ms | 687 | 725 | 1024 ms |
+| `recycling=1`, agent history, **before the fix** | 24265 | 1956 | — | 2504 | — |
+| fix + fork + warm-up, agent history (engine only) | 5791 | 532 | 646 | 730 | 945 |
+| **fix + fork + warm-up + faithful history** | **906** | **188** | **157** | **259** | **622** |
+
+End to end over HTTP with the real `mlc_llm serve` command, `LLMClient` and `harness.run_turn`:
+first delta **654 → 182 ms mean** (median 673 → 153, max 746 → 261). The turn after a barge-in:
+1004 ms with in-place reuse, **155 ms** with the fork policy. Decode is unchanged (58.1 tps).
+
+Gates, 0.8B `q0f16`: `prefix_cache_roundtrip.py` ALL PASS with the env at 0 and 1; scripted-history
+replay (`--scripted --max-tokens 10`) is 14/14 identical to the no-cache run for both fork+warm and
+in-place reuse; the fallback leg is 14/14 identical to the shipping pin-fork path. ⚠️ Free-running
+200-token replies are *not* a usable gate here: the shipping configuration itself matches the
+no-cache run on only 10/14 (late near-ties that then cascade through the history).
+
+### 25.4 Short prefill is a new regime, and it is at the wall
+
+`scripts/short_prefill_curve.py` — the workplan's shortest number was pp128:
+
+| tokens | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ms | 30.5 | 37.6 | 50.0 | 73.2 | 99.2 | 122.4 | 153.8 | 215.2 | 348.0 | 588.7 |
+
+A 32-token prefill costs 3.8 ms/token against 1.15 at 512. Traced (nsys, 10 requests): the MoE GEMM
+pair is **55%** (`v2` 1.13 ms/layer, `v21` 0.45), GDN `in_proj` 11%, the recurrence 8%. That is not a
+kernel defect — 256 (token, expert) rows touch on the order of a hundred distinct experts, and
+reading each once is ~0.95 ms/layer at 156 GB/s if ~130 are hit. The distinct-expert count at B=32
+was not measured, so "at the wall" is an estimate (84% at 130 experts, 65% at 100); either way there
+is no cheap lever, and once the cache works a turn's ~130–260 ms first-token time is mostly this.
+
+### 25.5 Decode, re-traced on the current lib
+
+17.19 ms/token (58.2 tps traced). Weight GEMVs 72.2%, the large ones at 89–100% of the wall and the
+two at 74–76% already shown to be shape-driven (§16.3); idle 5.7%; `rnn_state` copies 0.000 ms.
+Nothing new. Not measured: decode with the robot stack (GR00T, ASR, NanoOWL, TTS) sharing the GPU.
