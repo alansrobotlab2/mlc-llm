@@ -6,6 +6,137 @@ Format: one entry per work session. Keep it terse — what was done, what was le
 
 ---
 
+## 2026-12-04 (midday) — Qwen4 memory: n-gram table on disk, no `batch_verify`. 44.4 → 28.7 GB estimated, loads at gmu 0.5
+
+Asked for the two no-quality-cost size levers. New artifact `dist/qwen4-35B-A3B-q4f16_1-dt/`
+(`lib.so` + 41 GB `ngram_table_0.bin`); `dist/qwen4-35B-A3B-q4f16_1/` is untouched.
+
+**Numbers** (agent config: radix, 2 seqs, history 16, 262k KV; same-session A/B vs `lib_v3.so`)
+
+| | in memory (`lib_v3`) | on disk (`-dt`) |
+|---|---:|---:|
+| weights on GPU | 31.26 GB | 19.74 GB |
+| engine estimate | 44.43 GB | 28.65 GB (temp buffer 5.65 → 1.39 GB) |
+| MemAvailable drop after load + one chat | 32.0 GB | 21.8 GB |
+| lowest `gpu_memory_utilization` that loads | ~0.68 | 0.5 (alfiebot's default) |
+| pp128 / pp512 / pp2048 (new text) | 528 / 912 / 1068 | 514 / 871 / 997 |
+| decode | 50.4 | 50.4 |
+| replay ttft mean / max | 630 / 765 ms @0.68 | 625 / 754 ms @0.5 |
+
+Prefill of *new* text is 2.5 / 4.5 / 6.7% slower: its rows are never cached (table read
+25 ms per 512 tokens cold, 6 ms cached; 100 vs 16 ms at 2048). Decode pays 0.2 ms/token cold
+and does not show it. KV at 128k / 64k takes a further 2.7 / 4.0 GB off, at runtime.
+
+**What changed**
+- `Qwen4MoEConfig.ngram_table_on_disk` (or `QWEN4_NGRAM_ON_DISK=1` at convert/gen_config; the
+  resolved value lands in mlc-chat-config so compile follows the weights). The embedding then
+  has no params: rows come from `op.extern("vm.builtin.mlc_disk_table_gather", ...)`.
+  **The `vm.builtin.` prefix is load-bearing**: RewriteCUDAGraph captures any other extern
+  with static args as a kernel launch, and decode would replay the capture-time rows.
+- `cpp/support/disk_table.{h,cc}`: the reader. `ModelImpl` opens whatever
+  `<model dir>/mlc-disk-tables.json` lists. Stats/evict hooks under `mlc.disk_table.*`.
+- `model/qwen4_moe/qwen4_ngram_table.py`: writes the table (fp16, unquantized: bf16 → fp16 is
+  exact down to subnormal rounding, max error 3e-8, checked while writing; 81 s) and derives
+  a model dir from an existing one by hard-linking the other shards. No re-quantization.
+- `batch_verify` is built only with `QWEN4_BATCH_VERIFY=1`. The engine asserts on it only
+  when speculative decoding is requested; message now says how to get it.
+- `scripts/disk_table_bench.py` (cold/warm, phase split), `qwen4_tiny_parity.py` opens tables.
+
+**Gates** (`-dt/lib.so`): raw 370/370 both modes, chat-turn 158/158 both modes (the in-memory
+build's one q4 near-tie in `disable` went the other way; not evidence of anything), negative
+control 351 failures. Tiny: parity ALL PASS on a derived dir and on a from-scratch convert,
+and **bit-identical** logits against an in-param lib built from the same tree (prefill +
+25 decodes × 4 prompts × 2 history modes).
+
+**This Orin loses NVMe completion interrupts, and that nearly shipped a 30 s freeze**
+- First cold-decode bench: one leg took 30 s. Reproduced with no model (16 cold pages every
+  20 ms): 2 stalls in 41k reads, each exactly the 30 s NVMe timeout. Kernel log:
+  `nvme nvme0: I/O tag … QID … timeout, completion polled` — **89 since the 2026-11-27 boot**,
+  4-8 on idle days. The drive answers, the interrupt is lost. Bulk I/O never notices (the next
+  completion on the queue delivers it); isolated single-page reads do. ~1 in 10k cold reads,
+  i.e. once per ~1000 generated tokens.
+- No root here, so the reader works around it (`RowReader`): `preadv2(RWF_NOWAIT)` per row,
+  `POSIX_FADV_WILLNEED` for misses, poll; no progress for 1 ms → submit one async O_DIRECT read
+  from the same CPU (queues are per CPU, 1:1 here) so its interrupt flushes the stuck one;
+  then from every CPU; then a blocking read. 307,200 cold reads: 31 stalls, all released by
+  the first step, worst call 1.56 ms, zero wrong rows. Cached reads: max 0.29 ms.
+- **Characterised later the same day, still without root** (`scripts/nvme_lost_irq_probe.py`,
+  45 s per run, releases its own stalls):
+  - Not a power state: same rate with zero gap between bursts (223 stalls / 1.77M reads) as
+    with 5 ms gaps. APST only acts after 100 ms idle. **Turning APST off would not fix it**
+    (I had suggested that; wrong).
+  - Needs several completions close together: 16-page bursts stall ~2 per 1000; 1-page and
+    2-page bursts 0 in 65k each. Always exactly one read left behind, the last of the burst.
+  - Per queue: a read on another CPU's queue released 0 of 94 stalls; one on the same queue
+    releases all of them within 10 us. So the host MSI controller is not sitting on a latched
+    interrupt; that vector's last message either was never sent or was handled before its
+    completion entry could be seen.
+  - Setup: MSI-X (13 vectors), all hard interrupts land on CPU 0, handlers are threaded
+    (`nvme.use_threaded_interrupts=1`, which is NVIDIA's stock extlinux.conf, not a local
+    edit). Stalls are spread over all 12 queues in the kernel log.
+  - **It is a known Jetson issue, not this drive.** NVIDIA forum thread 380388 ("Nvme
+    timeout, completion polled", Aug-Nov 2026): AGX Orin and Orin Nano on L4T R39.2.1 /
+    6.8.12-1021-tegra, with WD SN7100, Kingston KC3000, Crucial and WD SN700 drives; same
+    log line, all queue interrupts on CPU 0. NVIDIA, 2026-11-30: "it is a known issue and we
+    are still tracking it internally"; no release named. Reported there as NOT fixing it:
+    APST off, ASPM, HMB off, **NVMe threaded interrupts off**, deep CPU idle off, Gen3 link.
+    So the reboot test I proposed (drop `nvme.use_threaded_interrupts=1`) is not worth a
+    reboot, and new drive firmware is not the lever either. The one reported fix is a
+    community port that routes the M.2 slot's MSIs through GICv2m instead of the DesignWare
+    chained MSI path (patched PCIe module + device tree, in the initrd; tested by two
+    people for minutes, not soaked; R39.2.1, we run R39.2.2 / -1029). Not applied here.
+  - From the owner's `nvme id-ctrl` / `fw-log` / `lspci -vv`: MSI-X enabled (65 vectors
+    offered), link 16GT/s x4, ASPM and L1 substates off, AER status clean and no AER lines in
+    the journal, fw 620361WD is the only image. Nothing wrong at the link or drive level.
+  - **Userspace stopgap, measured: `scripts/nvme_irq_heartbeat.py`.** One thread per CPU,
+    one 4 KiB O_DIRECT read every N ms, so every queue gets an interrupt every N ms. Probe
+    with `--no-kick` (stalls left alone, duration timed):
+
+    | | lost interrupts | each lasted (median / p90 / max) |
+    |---|---:|---|
+    | no heartbeat, 20 s | 2 in 14k reads | 8.0 s and 20.1 s |
+    | heartbeat 50 ms, 60 s | 137 in 1.07M reads | 26.8 / 45.5 / 50.1 ms |
+    | heartbeat 10 ms, 45 s | 87 in 830k reads | 6.6 / 9.2 / 10.4 ms |
+
+    The rate of lost interrupts does not change (1.1-1.4 per 10k reads); their cost does.
+    The two unprotected stalls ended before the 30 s timeout with no kernel line, presumably
+    released by unrelated I/O from the same CPU (the root filesystem is on this drive); not
+    verified.
+  - **Installed (owner: "lets do 1") as a systemd user service**, 50 ms, reading
+    `/boot/Image`: unit `~/.config/systemd/user/nvme-irq-heartbeat.service`, script copy in
+    `~/.local/lib/nvme-irq-heartbeat/` (so the repo can change under it), system python.
+    Linger is on for this user, so it starts at boot; a reboot was not tested. Sources and
+    install/remove commands: `scripts/nvme-irq-heartbeat.service`. With the service running,
+    `--no-kick` on CPUs 5 / 0 / 11: 84 / 30 / 6 lost interrupts, max 49.9 / 49.9 / 46.3 ms.
+    Cost: 1.03% of one core (cgroup accounting, 123 s). No new "completion polled" lines.
+    Inference was not A/B'd with the heartbeat on.
+
+**Wrong turns**
+- Compiled without `MLC_MOE_GEMM_V2=1`: pp512 217 instead of 913, decode identical, gates
+  fine. The env var is in no log; recovered from the session transcript. Now in memory.
+- First watchdog used 8 pinned reader threads + 8 kicker threads. Worked for stalls, but 1.5%
+  of fully cached decode reads took 1-4 ms waiting for a helper to run. I blamed c7 idle exit
+  latency; wrong, jetson_clocks has c7 disabled (`disable=1`). Cause not established; the
+  inline reader has no helpers on the decode path, so it no longer matters.
+- `RWF_NOWAIT` alone does not start the read on this kernel (EAGAIN forever); it needs the
+  explicit WILLNEED.
+- mmap + `MADV_WILLNEED` from one thread: 57-67 ms per cold 512 tokens, CPU-bound in
+  submission (~7 us/page). Hence the 8-thread pool for reads of ≥ 512 rows.
+
+**Not done**
+- The GPU idles during the table read. Fetching the row ids before layer 0 is queued and
+  reading while it runs (two externs, begin/end) would hide min(read, layer 0): roughly half
+  the prefill penalty. Not built; needs the compiler to keep the begin call ahead of layer 0.
+- Qwen3.6 still builds `batch_verify` (its reservation: 4.67 GB). Same switch would apply.
+- alfiebot (later the same day, done by the alfiebot_ws session, uncommitted there): the serve
+  node defaults to the `-dt` build. With the Qwen3 tool prompt Qwen4 scored 26/40 on its
+  `tool_choice_eval` over HTTP (Qwen3.6: 37/40); with Qwen4's native format (tools in the
+  release layout, XML-form calls, results as `role: "tool"`) 39/40. Unpinned at temperature 0
+  the same eval gave 37/40, so forking from the pin changes outputs: the radix-vs-disable
+  numerics item from the first Qwen4 entry, still open. Full voice stack not tested.
+  `scripts/qwen4_conv_template_check.py` now covers tool round trips (4/4 match the jinja).
+- Nothing is committed.
+
 ## 2026-12-04 (later) — Prefill glue: a third of prefill was one-element-per-thread kernels. Qwen4 pp512 689 → 911, Qwen3.6 846 → 1048
 
 Asked for more headroom on Qwen4. The per-kernel A/B against Qwen3.6 put all 4.4 ms/token of
@@ -80,6 +211,57 @@ radix on `lib_ringfix`, disable on `lib_v3`. MLC's own distribution there (tempe
   control, so it needs that model's exactness gate.
 - Decode is otherwise at the wall: in_proj, MoE gemv and lm_head are 89-103% of 156 GB/s.
 - `3rdparty/tvm` gemv.py edit is uncommitted, as is everything else.
+
+## 2026-12-04 — Qwen4-35B-A3B: converted, gated, 17 → 48 tok/s; three latent bugs found on the way
+
+Qwen/Qwen4-35B-A3B (Qwen3.6 backbone + 4-stream hyper-connections, a 20B-param n-gram PLE at
+layer 1, QSA sparse attention) runs at q4f16_1 from `dist/qwen4-35B-A3B-q4f16_1/lib.so` with
+the shipping recipe. Model: `python/mlc_llm/model/qwen4_moe/`, template `qwen4_nothink`.
+
+**Numbers** (prose corpus, radix, same session A/B against `qwen3_6-35B-A3B-q4f16_1_fused/lib.so`):
+
+| | pp512 | pp2048 | decode | replay ttft mean |
+|---|---:|---:|---:|---:|
+| Qwen3.6 | 846 | 946 | 60.0 | 639 ms |
+| Qwen4 first build | 110 | 119 | 17.0 | 3725 ms (cache dead) |
+| Qwen4 shipped | 689 | 762 | 48.2 | 794 ms |
+
+**Gates** (fp32 layer-streamed HF reference, `scripts/qwen4_35b_reference.py --dtype fp32`):
+raw 370/370 both modes; chat-template set (`--prompt-set chat`, cut at the turn's end)
+158/158 `disable`, **157/158 `radix` — open, see below**. Negative control: 351 wide failures.
+
+**Perf, in order**
+- `group_rms_norm` / `ple_gate` TEs indexed a flat `(…, 4H)` axis with `c // H`: dlight fell
+  back, 366 us × 84 per token = 30 ms/token. Reshaped to `(…, hc, H)` → 3.2 us. 17 → 36 tok/s.
+- HC `down` (8192→256) and `block_inject` (8192→4) got 4 and 1 CTAs from dlight's GEMV rule.
+  `splitk_decode_linear`: scheduled TIR split-K over packed q4 (bench: `qwen4_hc_splitk_bench.py`,
+  inject 23.4 → 2.3 us). 36 → 47.7. Row-per-thread layout measured and refused (2x worse).
+- down + inject fused into one (lowrank+hc)-row linear (loader concatenates); stream mix as an
+  explicit 4-term sum instead of `op.sum(axis=2)` (945 us/call at prefill). pp512 586 → 695.
+
+**Bugs found**
+1. *n-gram EOS was <|im_end|>.* `compile` merges the chat config's top level over
+   `model_config`; top-level `eos_token_id` is the stop list, `[0]` = 248046. Every chat turn
+   reset n-gram context; raw-text gate prompts could not see it. New field `ngram_eos_token_id`;
+   a list now raises. The chat gate fails the old lib at pos 0 in both modes.
+2. *Hybrid prefix cache silently off for libs without to-last-hidden.* `IsCachePrefillSupported`
+   demanded `batch_prefill_to_last_hidden_states_with_history`; Qwen4 exports no to-last-hidden.
+   Every turn re-prefilled ~2.8K tokens. Fixed in `cpp/serve/model.cc`. **Consequence: every
+   earlier "radix" gate of Qwen4 had been a second `disable` run.**
+3. *`rnn_state_set_with_history` raced when `seq_len > max_history`* (generic kernel; the
+   GDN kernels already guard). Fixed with the same surviving-write guard in `nn/rnn_state.py`;
+   tiny parity now covers rings of 4 and 8.
+
+**Open**
+- radix vs disable differ by ~15% in logits on the 35B (`debug_prefill_with_history`, debug
+  lib `lib_debug.so`): flat ~5e-4 from layer 0 (GDN kernel accumulation order), spike at the
+  PLE layer, compounding through MoE. One wide-margin flip (chat p3 pos 0, margin 4.1). Read as
+  numerics, not proven; needs a per-layer fp32 HF comparison of both paths to settle.
+- Memory: params 29.8 GB (n-gram table 11.5 GB) — does not fit alfiebot's
+  `gpu_memory_utilization=0.5`; measured at 0.68.
+- QSA: dense attention past 2051 tokens vs QSA, fp32: +0.5% argmax disagreement, NLL ±0.3%
+  (`qwen4_qsa_gap.py`, 8K). Not implemented.
+- bf16 HF is not an oracle here: appending tokens moves bf16 logits by up to 7.8 on chat text.
 
 ## 2026-07-26e — Item 0i lands and retracts the roofline: the MoE is at 45% of the wall, not 85%
 

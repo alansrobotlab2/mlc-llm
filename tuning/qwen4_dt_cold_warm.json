@@ -1,0 +1,343 @@
+{
+  "prefill": [
+    {
+      "leg": "cold",
+      "wall_ms": 587.2963060392067,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 1,
+        "rows_read": 8192,
+        "cold_rows": 0,
+        "seconds": 0.042688,
+        "sync_seconds": 0.014196,
+        "advise_seconds": 0,
+        "copy_seconds": 0.0281039,
+        "upload_seconds": 0.000388134,
+        "stall_kicks": 10,
+        "resident_bytes": 27119616
+      }
+    },
+    {
+      "leg": "warm",
+      "wall_ms": 564.2261429456994,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 1,
+        "rows_read": 8192,
+        "cold_rows": 0,
+        "seconds": 0.0201258,
+        "sync_seconds": 0.0141537,
+        "advise_seconds": 0,
+        "copy_seconds": 0.00568403,
+        "upload_seconds": 0.000288069,
+        "stall_kicks": 0,
+        "resident_bytes": 27119616
+      }
+    },
+    {
+      "leg": "cold",
+      "wall_ms": 579.8668750794604,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 1,
+        "rows_read": 8192,
+        "cold_rows": 0,
+        "seconds": 0.040782,
+        "sync_seconds": 0.0142201,
+        "advise_seconds": 0,
+        "copy_seconds": 0.026179,
+        "upload_seconds": 0.000382918,
+        "stall_kicks": 5,
+        "resident_bytes": 28536832
+      }
+    },
+    {
+      "leg": "warm",
+      "wall_ms": 559.3326250091195,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 1,
+        "rows_read": 8192,
+        "cold_rows": 0,
+        "seconds": 0.0202038,
+        "sync_seconds": 0.0141837,
+        "advise_seconds": 0,
+        "copy_seconds": 0.0057376,
+        "upload_seconds": 0.000282532,
+        "stall_kicks": 0,
+        "resident_bytes": 28536832
+      }
+    },
+    {
+      "leg": "cold",
+      "wall_ms": 583.3698420319706,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 1,
+        "rows_read": 8192,
+        "cold_rows": 0,
+        "seconds": 0.0362478,
+        "sync_seconds": 0.0142598,
+        "advise_seconds": 0,
+        "copy_seconds": 0.0216042,
+        "upload_seconds": 0.000383814,
+        "stall_kicks": 1,
+        "resident_bytes": 29061120
+      }
+    },
+    {
+      "leg": "warm",
+      "wall_ms": 567.1009090729058,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 1,
+        "rows_read": 8192,
+        "cold_rows": 0,
+        "seconds": 0.0202712,
+        "sync_seconds": 0.0142261,
+        "advise_seconds": 0,
+        "copy_seconds": 0.00574969,
+        "upload_seconds": 0.000295333,
+        "stall_kicks": 0,
+        "resident_bytes": 29061120
+      }
+    },
+    {
+      "leg": "cold",
+      "wall_ms": 589.7182639455423,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 1,
+        "rows_read": 8192,
+        "cold_rows": 0,
+        "seconds": 0.0425206,
+        "sync_seconds": 0.0141523,
+        "advise_seconds": 0,
+        "copy_seconds": 0.0279882,
+        "upload_seconds": 0.000380198,
+        "stall_kicks": 1,
+        "resident_bytes": 30814208
+      }
+    },
+    {
+      "leg": "warm",
+      "wall_ms": 566.7142790043727,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 1,
+        "rows_read": 8192,
+        "cold_rows": 0,
+        "seconds": 0.0201355,
+        "sync_seconds": 0.0141573,
+        "advise_seconds": 0,
+        "copy_seconds": 0.00569904,
+        "upload_seconds": 0.000279172,
+        "stall_kicks": 0,
+        "resident_bytes": 30814208
+      }
+    }
+  ],
+  "decode": [
+    {
+      "leg": "cold",
+      "tokens": 128,
+      "decode_tps": 50.51892677609459,
+      "gather_ms_per_call": 0.6888828125,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 128,
+        "rows_read": 2544,
+        "cold_rows": 0,
+        "seconds": 0.088177,
+        "sync_seconds": 0.0570226,
+        "advise_seconds": 0,
+        "copy_seconds": 0.0278546,
+        "upload_seconds": 0.00329977,
+        "stall_kicks": 3,
+        "resident_bytes": 9695232
+      }
+    },
+    {
+      "leg": "warm",
+      "tokens": 128,
+      "decode_tps": 50.990310503612776,
+      "gather_ms_per_call": 0.5315757812499999,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 128,
+        "rows_read": 2544,
+        "cold_rows": 0,
+        "seconds": 0.0680417,
+        "sync_seconds": 0.0577097,
+        "advise_seconds": 0,
+        "copy_seconds": 0.0081592,
+        "upload_seconds": 0.00217281,
+        "stall_kicks": 2,
+        "resident_bytes": 9695232
+      }
+    },
+    {
+      "leg": "cold",
+      "tokens": 128,
+      "decode_tps": 50.61043267263775,
+      "gather_ms_per_call": 0.6757195312500001,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 128,
+        "rows_read": 2544,
+        "cold_rows": 0,
+        "seconds": 0.0864921,
+        "sync_seconds": 0.0572646,
+        "advise_seconds": 0,
+        "copy_seconds": 0.0268623,
+        "upload_seconds": 0.00236516,
+        "stall_kicks": 3,
+        "resident_bytes": 9658368
+      }
+    },
+    {
+      "leg": "warm",
+      "tokens": 128,
+      "decode_tps": 50.851863775182814,
+      "gather_ms_per_call": 0.52867734375,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 128,
+        "rows_read": 2544,
+        "cold_rows": 0,
+        "seconds": 0.0676707,
+        "sync_seconds": 0.0573019,
+        "advise_seconds": 0,
+        "copy_seconds": 0.00815732,
+        "upload_seconds": 0.00221146,
+        "stall_kicks": 2,
+        "resident_bytes": 9658368
+      }
+    },
+    {
+      "leg": "cold",
+      "tokens": 128,
+      "decode_tps": 50.67026866791225,
+      "gather_ms_per_call": 0.61757578125,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 128,
+        "rows_read": 2544,
+        "cold_rows": 0,
+        "seconds": 0.0790497,
+        "sync_seconds": 0.0572998,
+        "advise_seconds": 0,
+        "copy_seconds": 0.0194775,
+        "upload_seconds": 0.00227245,
+        "stall_kicks": 1,
+        "resident_bytes": 6029312
+      }
+    },
+    {
+      "leg": "warm",
+      "tokens": 128,
+      "decode_tps": 50.91183672839825,
+      "gather_ms_per_call": 0.5306023437499999,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 128,
+        "rows_read": 2544,
+        "cold_rows": 0,
+        "seconds": 0.0679171,
+        "sync_seconds": 0.0572763,
+        "advise_seconds": 0,
+        "copy_seconds": 0.00839083,
+        "upload_seconds": 0.00224992,
+        "stall_kicks": 2,
+        "resident_bytes": 6029312
+      }
+    },
+    {
+      "leg": "cold",
+      "tokens": 128,
+      "decode_tps": 50.574047052784024,
+      "gather_ms_per_call": 0.66219453125,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 128,
+        "rows_read": 2544,
+        "cold_rows": 0,
+        "seconds": 0.0847609,
+        "sync_seconds": 0.0576147,
+        "advise_seconds": 0,
+        "copy_seconds": 0.0248615,
+        "upload_seconds": 0.00228475,
+        "stall_kicks": 3,
+        "resident_bytes": 7602176
+      }
+    },
+    {
+      "leg": "warm",
+      "tokens": 128,
+      "decode_tps": 50.85756127951899,
+      "gather_ms_per_call": 0.5271890625000001,
+      "stats": {
+        "key": "qwen4_ngram_table_0",
+        "rows": 160003584,
+        "dim": 128,
+        "file_bytes": 40960921600,
+        "calls": 128,
+        "rows_read": 2544,
+        "cold_rows": 0,
+        "seconds": 0.0674802,
+        "sync_seconds": 0.0571552,
+        "advise_seconds": 0,
+        "copy_seconds": 0.00807875,
+        "upload_seconds": 0.00224625,
+        "stall_kicks": 2,
+        "resident_bytes": 7602176
+      }
+    }
+  ],
+  "resident_bytes": 7602176
+}

@@ -93,6 +93,8 @@ ModelMetadata ModelMetadata::FromJSON(const tvm::ffi::json::Object& metadata,
   result.pipeline_parallel_stages =
       json::LookupOrDefault<int64_t>(metadata, "pipeline_parallel_stages", 1);
   result.disaggregation = json::LookupOrDefault<bool>(metadata, "disaggregation", false);
+  result.forward_takes_input_ids =
+      json::LookupOrDefault<bool>(metadata, "forward_takes_input_ids", false);
   result.model_task = json::LookupOrDefault<std::string>(metadata, "model_task", "chat");
   if (metadata.count("embedding_metadata")) {
     tvm::ffi::json::Object emb =

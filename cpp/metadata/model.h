@@ -96,6 +96,9 @@ struct ModelMetadata {
   bool disaggregation;
   int64_t attention_sink_size;
   int64_t seqlen_padding_factor;
+  /*! \brief The forward functions take the raw token ids as an argument after the embeddings
+   * (Qwen4 per-layer n-gram embeddings hash the ids inside the forward). */
+  bool forward_takes_input_ids = false;
   std::vector<Param> params;
   std::unordered_map<std::string, int64_t> memory_usage;
   KVStateKind kv_state_kind;

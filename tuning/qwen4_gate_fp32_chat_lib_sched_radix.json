@@ -1,0 +1,283 @@
+{
+  "model_lib": "dist/qwen4-35B-A3B-q4f16_1/lib_sched.so",
+  "prefix_cache_mode": "radix",
+  "tau": 2.0,
+  "wide_total": 190,
+  "wide_bad": 6,
+  "narrow_total": 50,
+  "narrow_bad": 29,
+  "sweep": {
+    "0.0": [
+      240,
+      35
+    ],
+    "0.5": [
+      217,
+      21
+    ],
+    "1.0": [
+      205,
+      11
+    ],
+    "2.0": [
+      190,
+      6
+    ],
+    "4.0": [
+      177,
+      2
+    ],
+    "8.0": [
+      133,
+      0
+    ]
+  },
+  "per_prompt": [
+    {
+      "wide": 27,
+      "wide_bad": 0,
+      "mismatches": [
+        {
+          "pos": 17,
+          "margin": 1.167764663696289,
+          "expected": "#",
+          "got": "<|endoftext|>"
+        },
+        {
+          "pos": 18,
+          "margin": 1.1144332885742188,
+          "expected": " ",
+          "got": "M"
+        },
+        {
+          "pos": 19,
+          "margin": 0.0697946548461914,
+          "expected": "iver",
+          "got": " Please"
+        },
+        {
+          "pos": 21,
+          "margin": 0.3466224670410156,
+          "expected": " -",
+          "got": ":"
+        },
+        {
+          "pos": 23,
+          "margin": 0.3337841033935547,
+          "expected": " out",
+          "got": " sim"
+        },
+        {
+          "pos": 26,
+          "margin": 0.5578556060791016,
+          "expected": " test",
+          "got": "\n"
+        },
+        {
+          "pos": 27,
+          "margin": 0.2694549560546875,
+          "expected": "bench",
+          "got": ".v"
+        },
+        {
+          "pos": 29,
+          "margin": 0.8990116119384766,
+          "expected": " &&",
+          "got": " design"
+        },
+        {
+          "pos": 36,
+          "margin": 1.7626018524169922,
+          "expected": "test",
+          "got": "Command"
+        }
+      ]
+    },
+    {
+      "wide": 31,
+      "wide_bad": 1,
+      "mismatches": [
+        {
+          "pos": 5,
+          "margin": 0.854759156703949,
+          "expected": "Pr",
+          "got": "2"
+        },
+        {
+          "pos": 27,
+          "margin": 3.244874954223633,
+          "expected": "#",
+          "got": "Question"
+        },
+        {
+          "pos": 28,
+          "margin": 1.9971436262130737,
+          "expected": " ",
+          "got": " Alf"
+        },
+        {
+          "pos": 29,
+          "margin": 0.7350931167602539,
+          "expected": "\u4e3a\u4ec0\u4e48",
+          "got": "1"
+        },
+        {
+          "pos": 30,
+          "margin": 0.33403968811035156,
+          "expected": " ",
+          "got": "\u9700\u8981"
+        },
+        {
+          "pos": 32,
+          "margin": 0.8281955122947693,
+          "expected": "2",
+          "got": "3"
+        }
+      ]
+    },
+    {
+      "wide": 33,
+      "wide_bad": 2,
+      "mismatches": [
+        {
+          "pos": 0,
+          "margin": 4.143035888671875,
+          "expected": "1",
+          "got": "Ten"
+        },
+        {
+          "pos": 32,
+          "margin": 2.864715576171875,
+          "expected": "#",
+          "got": "B"
+        },
+        {
+          "pos": 33,
+          "margin": 9.5367431640625e-07,
+          "expected": " ",
+          "got": " ["
+        },
+        {
+          "pos": 34,
+          "margin": 0.06270980834960938,
+          "expected": "\u4e00\u952e",
+          "got": " ["
+        },
+        {
+          "pos": 35,
+          "margin": 0.7793207168579102,
+          "expected": "\u6279\u91cf",
+          "got": "\u56de\u590d"
+        },
+        {
+          "pos": 36,
+          "margin": 0.5013856887817383,
+          "expected": "\u751f\u6210",
+          "got": "\u4e0b\u8f7d"
+        },
+        {
+          "pos": 37,
+          "margin": 0.5517120361328125,
+          "expected": "\uff01",
+          "got": "\u77ed\u89c6\u9891"
+        }
+      ]
+    },
+    {
+      "wide": 30,
+      "wide_bad": 2,
+      "mismatches": [
+        {
+          "pos": 27,
+          "margin": 3.2151145935058594,
+          "expected": "\n",
+          "got": "|"
+        },
+        {
+          "pos": 29,
+          "margin": 2.937101364135742,
+          "expected": "#",
+          "got": "Question"
+        },
+        {
+          "pos": 30,
+          "margin": 0.15465641021728516,
+          "expected": " ",
+          "got": " Adjust"
+        },
+        {
+          "pos": 31,
+          "margin": 0.49524974822998047,
+          "expected": "\u57fa\u4e8e",
+          "got": "1"
+        },
+        {
+          "pos": 32,
+          "margin": 0.2397698163986206,
+          "expected": " Spring",
+          "got": "\u4e0a\u8ff0"
+        },
+        {
+          "pos": 35,
+          "margin": 0.03782081604003906,
+          "expected": "\u548c",
+          "got": "3"
+        }
+      ]
+    },
+    {
+      "wide": 33,
+      "wide_bad": 1,
+      "mismatches": [
+        {
+          "pos": 0,
+          "margin": 0.1340656280517578,
+          "expected": "One",
+          "got": "one"
+        },
+        {
+          "pos": 33,
+          "margin": 0.3038902282714844,
+          "expected": "<|endoftext|>",
+          "got": "Question"
+        },
+        {
+          "pos": 34,
+          "margin": 4.134550094604492,
+          "expected": "Question",
+          "got": "#"
+        },
+        {
+          "pos": 35,
+          "margin": 1.4696769714355469,
+          "expected": ":",
+          "got": "\n"
+        },
+        {
+          "pos": 39,
+          "margin": 0.8837852478027344,
+          "expected": " main",
+          "got": " primary"
+        }
+      ]
+    },
+    {
+      "wide": 36,
+      "wide_bad": 0,
+      "mismatches": [
+        {
+          "pos": 10,
+          "margin": 0.6309967637062073,
+          "expected": "\n",
+          "got": "\n\n"
+        },
+        {
+          "pos": 22,
+          "margin": 0.4918689727783203,
+          "expected": "January",
+          "got": "The"
+        }
+      ]
+    }
+  ]
+}

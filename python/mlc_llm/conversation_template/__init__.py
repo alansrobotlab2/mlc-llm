@@ -30,6 +30,7 @@ from . import (
     qwen3,
     qwen3_5,
     qwen3_5_vl,
+    qwen4,
     redpajama,
     rwkv,
     stablelm,

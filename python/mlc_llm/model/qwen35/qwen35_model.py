@@ -1595,6 +1595,16 @@ class Qwen35GatedDeltaNet(nn.Module):
         # Output gating norm — per-head RMSNorm (shared weight across heads)
         self.norm = nn.RMSNorm(self.value_head_dim, -1, config.rms_norm_eps, bias=False)
 
+        # Activation on the z gate after the gated norm. Qwen3.5/3.6 use SiLU (HF's
+        # RMSNormGated default); Qwen4 sets `output_gate_type: "sigmoid"`. Read with getattr
+        # so configs without the field keep SiLU and existing builds are unchanged.
+        self.output_gate_type = getattr(config, "output_gate_type", None) or "silu"
+        if self.output_gate_type not in ("silu", "sigmoid"):
+            raise ValueError(f"Unsupported GDN output_gate_type {self.output_gate_type!r}")
+
+    def _output_gate(self, z: Tensor) -> Tensor:
+        return op.sigmoid(z) if self.output_gate_type == "sigmoid" else op.silu(z)
+
     def _in_proj(self, hidden_states: Tensor, per_token_seq: int = 0):
         """Fused input projection, split back into (qkv, z, alpha, beta_raw).
 
@@ -1760,7 +1770,7 @@ class Qwen35GatedDeltaNet(nn.Module):
         # Output gating
         out_normed = self.norm(out_recurrent)
         out_flat = op.reshape(out_normed, (b, s, n_vh * V))
-        out_gated = out_flat * op.silu(z)
+        out_gated = out_flat * self._output_gate(z)
         return self.out_proj(out_gated), state
 
     def forward_with_history(
@@ -1930,7 +1940,7 @@ class Qwen35GatedDeltaNet(nn.Module):
 
         out_normed = self.norm(out_recurrent)
         out_flat = op.reshape(out_normed, (b, s, n_vh * V))
-        out_gated = out_flat * op.silu(z)
+        out_gated = out_flat * self._output_gate(z)
         # out_proj per-token at small static seq for the same reason as in_proj_*.
         if isinstance(s, int) and 1 < s <= 5:
             og_parts = op.split(out_gated, indices_or_sections=s, axis=1)

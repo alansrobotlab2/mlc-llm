@@ -416,6 +416,7 @@ CONV_TEMPLATES = {
     "qwen3",
     "qwen3_5",
     "qwen3_5_nothink",
+    "qwen4_nothink",
     "qwen3_5_vl",
     "qwen3_5_vl_nothink",
 }

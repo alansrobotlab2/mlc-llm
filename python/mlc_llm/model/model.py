@@ -54,6 +54,7 @@ from .qwen3_5_moe_mtp_draft import (
 )
 from .qwen3_5_moe_vl import qwen3_5_moe_vl_loader, qwen3_5_moe_vl_model
 from .qwen3_5_vl import qwen3_5_vl_loader, qwen3_5_vl_model
+from .qwen4_moe import qwen4_moe_loader, qwen4_moe_model
 from .rwkv5 import rwkv5_loader, rwkv5_model
 from .rwkv6 import rwkv6_loader, rwkv6_model
 from .stable_lm import stablelm_loader, stablelm_model
@@ -447,6 +448,18 @@ MODELS: Dict[str, Model] = {  # noqa: UP006
         },
         quantize=make_quantization_functions(
             qwen35_mtp_draft_model.Qwen35MTPDraftLM,
+        ),
+    ),
+    "qwen4_moe": Model(
+        name="qwen4_moe",
+        model=qwen4_moe_model.Qwen4MoEForCausalLM,
+        config=qwen4_moe_model.Qwen4MoEConfig,
+        source={
+            "huggingface-torch": qwen4_moe_loader.huggingface,
+            "huggingface-safetensor": qwen4_moe_loader.huggingface,
+        },
+        quantize=make_quantization_functions(
+            qwen4_moe_model.Qwen4MoEForCausalLM,
         ),
     ),
     "qwen3_5_moe": Model(

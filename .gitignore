@@ -346,3 +346,6 @@ gallery/how_to/work_with_microtvm/micro_tvmc.py
 .gdb_history
 
 dist
+
+# HF reference environment for the Qwen4 parity scripts
+.qwen4_ref_site/

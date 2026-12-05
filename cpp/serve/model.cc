@@ -15,6 +15,7 @@
 #include <limits>
 #include <unordered_set>
 
+#include "../support/disk_table.h"
 #include "../support/json_parser.h"
 #include "../support/vlm_utils.h"
 #include "config.h"
@@ -69,6 +70,9 @@ class ModelImpl : public ModelObj {
       : model_(model_path), device_(device), trace_enabled_(trace_enabled) {
     // Step 1. Process model config json string.
     LoadModelConfigJSON(model_config);
+    // Tables the model lib reads from disk instead of taking as parameters (Qwen4's n-gram
+    // table) have to be open before the first forward.
+    OpenDiskTablesForModel(std::string(model_path));
     // Step 2. Initialize vm, we use the packed function mechanism
     // so there is no explicit abi dependency on these extra
     // classes other than basic tvm runtime.
@@ -80,6 +84,7 @@ class ModelImpl : public ModelObj {
     this->Reset();
     // Step 4. Set model type
     this->kind = GetMetadata().kv_state_kind;
+    this->require_input_ids_ = GetMetadata().forward_takes_input_ids;
   }
 
   /*********************** Model Computation  ***********************/
@@ -127,6 +132,9 @@ class ModelImpl : public ModelObj {
 
   ObjectRef ImageEmbed(const ImageData& image_data, ObjectRef* dst, int offset) final {
     NVTXScopedRange nvtx_scope("ImageEmbed");
+    TVM_FFI_ICHECK(!require_input_ids_)
+        << "ImageEmbed is not supported on models whose forward takes token ids (Qwen4): it "
+           "writes no ids into the staging buffer PrepareInputIds reads.";
     TVM_FFI_ICHECK(ft_.image_embed_func_.defined())
         << "`image_embed` function is not found in the model. ";
 
@@ -267,6 +275,23 @@ class ModelImpl : public ModelObj {
     }
   }
 
+  /*!
+   * \brief The token ids of the embeddings the next forward consumes, shaped `shape`.
+   *
+   * Models whose forward needs raw ids (Qwen4: n-gram embeddings are hashed inside the layer
+   * stack) get them from `token_ids_storage_`: TokenEmbed writes the ids of every embedding it
+   * produces at the same offset it writes the embedding, so the first `prod(shape)` entries
+   * are exactly the ids behind the embeddings buffer. ImageEmbed writes no ids, so it refuses
+   * to run on such models.
+   */
+  ObjectRef PrepareInputIds(Shape shape) {
+    int64_t n = 1;
+    for (int64_t d : shape) n *= d;
+    TVM_FFI_ICHECK_LE(n, prefill_chunk_size_) << "input ids exceed the token id staging buffer";
+    Tensor host = token_ids_storage_->AllocTensor(0, shape, DataType::Int(32));
+    return ft_.CopyToWorker0(host, "forward_input_ids", {prefill_chunk_size_});
+  }
+
   Tensor BatchPrefill(const ObjectRef& embeddings, const std::vector<int64_t>& seq_ids,
                       const std::vector<int>& lengths, bool cache_prefill = false,
                       const Optional<Tensor>& position_ids = std::nullopt) final {
@@ -382,13 +407,20 @@ class ModelImpl : public ModelObj {
       // Route through the with-history variant when prefix-caching is requested.
       Function chosen_prefill =
           use_with_history ? ft_.prefill_with_history_func_ : prefill_func;
-      ret = require_mrope_positions_
-                ? chosen_prefill(embeddings_dref_or_nd, position_ids_dref_or_nd,
-                                 logit_pos_dref_or_nd, kv_cache_, rnn_state_, params_)
-                      .cast<ObjectRef>()
-                : chosen_prefill(embeddings_dref_or_nd, logit_pos_dref_or_nd, kv_cache_, rnn_state_,
-                                 params_)
-                      .cast<ObjectRef>();
+      if (require_input_ids_) {
+        TVM_FFI_ICHECK(!require_mrope_positions_) << "input ids + mRoPE positions not threaded";
+        ret = chosen_prefill(embeddings_dref_or_nd, PrepareInputIds({1, total_length}),
+                             logit_pos_dref_or_nd, kv_cache_, rnn_state_, params_)
+                  .cast<ObjectRef>();
+      } else {
+        ret = require_mrope_positions_
+                  ? chosen_prefill(embeddings_dref_or_nd, position_ids_dref_or_nd,
+                                   logit_pos_dref_or_nd, kv_cache_, rnn_state_, params_)
+                        .cast<ObjectRef>()
+                  : chosen_prefill(embeddings_dref_or_nd, logit_pos_dref_or_nd, kv_cache_,
+                                   rnn_state_, params_)
+                        .cast<ObjectRef>();
+      }
     } else if (seq_ids.size() == 1 && !padded) {
       TVM_FFI_ICHECK(!require_mrope_positions_)
           << "The single-sequence prefill path does not carry mRoPE positions. Every VL model "
@@ -434,6 +466,8 @@ class ModelImpl : public ModelObj {
                                      const std::vector<int64_t>& seq_ids,
                                      const std::vector<int>& lengths,
                                      bool cache_prefill = false) final {
+    TVM_FFI_ICHECK(!require_input_ids_)
+        << "BatchPrefillToLastHidden does not pass token ids yet; this model lib needs them (Qwen4).";
     NVTXScopedRange nvtx_scope(std::string("BatchPrefillToLastHidden") +
                                (cache_prefill ? " cache=1" : ""));
     TVM_FFI_ICHECK(!seq_ids.empty());
@@ -587,13 +621,20 @@ class ModelImpl : public ModelObj {
     ObjectRef ret;
     if (kind == KVStateKind::kHybrid) {
       // Hybrid always uses batch_decode (single_batch decode has tensor-based GDN args).
-      ret = require_mrope_positions_
-                ? ft_.decode_func_(embeddings_dref_or_nd,
-                                   PrepareMRoPEDeltas(mrope_deltas, num_sequence), kv_cache_,
-                                   rnn_state_, params_)
-                      .cast<ObjectRef>()
-                : ft_.decode_func_(embeddings_dref_or_nd, kv_cache_, rnn_state_, params_)
-                      .cast<ObjectRef>();
+      if (require_input_ids_) {
+        TVM_FFI_ICHECK(!require_mrope_positions_) << "input ids + mRoPE deltas not threaded";
+        ret = ft_.decode_func_(embeddings_dref_or_nd, PrepareInputIds({num_sequence, 1}),
+                               kv_cache_, rnn_state_, params_)
+                  .cast<ObjectRef>();
+      } else {
+        ret = require_mrope_positions_
+                  ? ft_.decode_func_(embeddings_dref_or_nd,
+                                     PrepareMRoPEDeltas(mrope_deltas, num_sequence), kv_cache_,
+                                     rnn_state_, params_)
+                        .cast<ObjectRef>()
+                  : ft_.decode_func_(embeddings_dref_or_nd, kv_cache_, rnn_state_, params_)
+                        .cast<ObjectRef>();
+      }
     } else if (seq_ids.size() == 1) {
       TVM_FFI_ICHECK(!require_mrope_positions_)
           << "The single-sequence decode path does not carry mRoPE deltas.";
@@ -636,6 +677,8 @@ class ModelImpl : public ModelObj {
   Tensor BatchTreeDecode(const ObjectRef& embeddings, const std::vector<int64_t>& seq_ids,
                          const std::vector<int>& lengths,
                          const std::vector<int64_t>& token_tree_parent_ptr) {
+    TVM_FFI_ICHECK(!require_input_ids_)
+        << "BatchTreeDecode does not pass token ids yet; this model lib needs them (Qwen4).";
     // This is similar to BatchDecode, except that it takes 'length', so that each sequence can have
     // multiple leaf nodes for decoding.
     NVTXScopedRange nvtx_scope("BatchTreeDecode num_seqs=" + std::to_string(seq_ids.size()));
@@ -708,6 +751,8 @@ class ModelImpl : public ModelObj {
 
   ObjectRef BatchDecodeToLastHidden(const ObjectRef& hidden_states_dref_or_nd,
                                     const std::vector<int64_t>& seq_ids) final {
+    TVM_FFI_ICHECK(!require_input_ids_)
+        << "BatchDecodeToLastHidden does not pass token ids yet; this model lib needs them (Qwen4).";
     NVTXScopedRange nvtx_scope("BatchDecodeToLastHidden num_seqs=" +
                                std::to_string(seq_ids.size()));
     int num_sequence = seq_ids.size();
@@ -790,8 +835,9 @@ class ModelImpl : public ModelObj {
     NVTXScopedRange nvtx_scope("BatchVerify num_tokens=" + std::to_string(total_length));
 
     TVM_FFI_ICHECK(ft_.verify_func_.defined())
-        << "`verify_with_embed` function is not found in the model. Please make sure the model is "
-           "compiled with flag `--sep-embed` and `--enable-batching`";
+        << "The model lib has no `batch_verify` function, so it cannot be the target of "
+           "speculative decoding. Some models build it only on request (Qwen4: compile with "
+           "QWEN4_BATCH_VERIFY=1).";
     TVM_FFI_ICHECK(ft_.kv_cache_begin_forward_func_.defined());
     TVM_FFI_ICHECK(ft_.kv_cache_end_forward_func_.defined());
     TVM_FFI_ICHECK(kv_cache_.defined()) << "KV cache has not been initialized.";
@@ -825,7 +871,11 @@ class ModelImpl : public ModelObj {
     }
     // args: embeddings, kv_cache, [rnn_state,] params
     ObjectRef ret;
-    if (kind == KVStateKind::kHybrid) {
+    if (kind == KVStateKind::kHybrid && require_input_ids_) {
+      ret = ft_.verify_func_(embeddings_dref_or_nd, PrepareInputIds({1, total_length}), kv_cache_,
+                             rnn_state_, params_)
+                .cast<ObjectRef>();
+    } else if (kind == KVStateKind::kHybrid) {
       ret =
           ft_.verify_func_(embeddings_dref_or_nd, kv_cache_, rnn_state_, params_).cast<ObjectRef>();
     } else {
@@ -864,6 +914,8 @@ class ModelImpl : public ModelObj {
                                     const std::vector<int64_t>& seq_ids,
                                     const std::vector<int>& lengths,
                                     const std::vector<int64_t>& token_tree_parent_ptr) final {
+    TVM_FFI_ICHECK(!require_input_ids_)
+        << "BatchVerifyToLastHidden does not pass token ids yet; this model lib needs them (Qwen4).";
     TVM_FFI_ICHECK(!seq_ids.empty());
     TVM_FFI_ICHECK_EQ(seq_ids.size(), lengths.size());
     int num_sequences = seq_ids.size();
@@ -1107,10 +1159,13 @@ class ModelImpl : public ModelObj {
     // already works). Both with-history entry points must be present so the
     // engine can drive both logits-emitting and to-last-hidden prefills through
     // the history-bearing path.
-    return kind == KVStateKind::kHybrid &&
-           ft_.prefill_with_history_func_.defined() &&
-           ft_.prefill_to_last_hidden_with_history_func_.defined() &&
-           ft_.rnn_state_set_use_history_mode_func_.defined();
+    // A lib with no to-last-hidden prefill at all (Qwen4: no spec-decode draft path) has
+    // nothing that needs the with-history variant; demanding it silently disabled the
+    // hybrid prefix cache for such libs (every turn re-prefilled the whole prompt).
+    bool to_last_hidden_ok = ft_.prefill_to_last_hidden_with_history_func_.defined() ||
+                             !ft_.prefill_to_last_hidden_func_.defined();
+    return kind == KVStateKind::kHybrid && ft_.prefill_with_history_func_.defined() &&
+           to_last_hidden_ok && ft_.rnn_state_set_use_history_mode_func_.defined();
   }
 
   bool RequiresMRoPEPositions() const final { return require_mrope_positions_; }
@@ -1464,6 +1519,9 @@ class ModelImpl : public ModelObj {
   std::string model_type_;
   // Whether the compiled entry points take mRoPE positions/deltas explicitly.
   bool require_mrope_positions_ = false;
+  /*! \brief Forward functions take the token ids after the embeddings (lib metadata
+   * `forward_takes_input_ids`). See PrepareInputIds. */
+  bool require_input_ids_ = false;
   //----------------------------
   // TVM related states
   //----------------------------

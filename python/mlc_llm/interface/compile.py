@@ -104,7 +104,7 @@ def _infer_kv_state_kind(model_type) -> str:
     # model_type contains "qwen3_5". Must come before the generic qwen3_5 branch.
     if model_type in ("qwen3_5_mtp_draft", "qwen3_5_moe_mtp_draft"):
         return "kv_cache"
-    if "qwen3_5" in model_type:
+    if "qwen3_5" in model_type or model_type.startswith("qwen4"):
         return "hybrid"
     return "kv_cache"
 
@@ -195,6 +195,9 @@ def _compile(args: CompileArgs, model_config: ConfigBase):
             "max_batch_size": getattr(model_config, "max_batch_size", 1),
             "active_vocab_size": avs,
             "model_task": args.model.model_task,
+            "forward_takes_input_ids": bool(
+                getattr(args.model.model, "FORWARD_TAKES_INPUT_IDS", False)
+            ),
         }
         if args.model.embedding_metadata:
             metadata["embedding_metadata"] = dataclasses.asdict(args.model.embedding_metadata)

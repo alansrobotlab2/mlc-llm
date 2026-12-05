@@ -1,0 +1,113 @@
+{
+  "model_lib": "dist/qwen4-35B-A3B-q4f16_1/lib_fusedhc.so",
+  "prefix_cache_mode": "disable",
+  "tau": 2.0,
+  "wide_total": 370,
+  "wide_bad": 0,
+  "narrow_total": 30,
+  "narrow_bad": 4,
+  "sweep": {
+    "0.0": [
+      400,
+      4
+    ],
+    "0.5": [
+      391,
+      1
+    ],
+    "1.0": [
+      386,
+      1
+    ],
+    "2.0": [
+      370,
+      0
+    ],
+    "4.0": [
+      293,
+      0
+    ],
+    "8.0": [
+      65,
+      0
+    ]
+  },
+  "per_prompt": [
+    {
+      "wide": 39,
+      "wide_bad": 0,
+      "mismatches": []
+    },
+    {
+      "wide": 39,
+      "wide_bad": 0,
+      "mismatches": []
+    },
+    {
+      "wide": 39,
+      "wide_bad": 0,
+      "mismatches": []
+    },
+    {
+      "wide": 39,
+      "wide_bad": 0,
+      "mismatches": []
+    },
+    {
+      "wide": 40,
+      "wide_bad": 0,
+      "mismatches": []
+    },
+    {
+      "wide": 34,
+      "wide_bad": 0,
+      "mismatches": []
+    },
+    {
+      "wide": 24,
+      "wide_bad": 0,
+      "mismatches": [
+        {
+          "pos": 20,
+          "margin": 0.2549934387207031,
+          "expected": " in",
+          "got": " are"
+        },
+        {
+          "pos": 21,
+          "margin": 0.3652315139770508,
+          "expected": " order",
+          "got": " Sw"
+        },
+        {
+          "pos": 31,
+          "margin": 1.5202102661132812,
+          "expected": ".",
+          "got": ","
+        }
+      ]
+    },
+    {
+      "wide": 37,
+      "wide_bad": 0,
+      "mismatches": [
+        {
+          "pos": 33,
+          "margin": 0.07002830505371094,
+          "expected": ",",
+          "got": "\n"
+        }
+      ]
+    },
+    {
+      "wide": 40,
+      "wide_bad": 0,
+      "mismatches": []
+    },
+    {
+      "wide": 39,
+      "wide_bad": 0,
+      "mismatches": []
+    }
+  ]
+}
