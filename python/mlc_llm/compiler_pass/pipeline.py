@@ -40,6 +40,7 @@ from .fuse_transpose_matmul import FuseTransposeMatmul
 from .lift_global_buffer_alloc import LiftTIRGlobalBufferAlloc
 from .low_batch_specialization import LowBatchGemvSpecialize
 from .pipeline_parallel_rewrite import PipelineParallelRewrite
+from .wide_fallback import WideFallback
 from .scatter_tuple_get_item import ScatterTupleGetItem
 
 logger = logging.getLogger(__name__)
@@ -157,7 +158,7 @@ def _mlc_llm_pipeline(
                         dl.gpu.GEMV(),
                         dl.gpu.Reduction(),
                         dl.gpu.GeneralReduction(),
-                        dl.gpu.Fallback(),
+                        WideFallback(),
                     )
                     if target.kind.name != "llvm"
                     else dl.ApplyDefaultSchedule(

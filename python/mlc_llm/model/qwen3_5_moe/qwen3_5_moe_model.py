@@ -137,6 +137,9 @@ class Qwen35MoESparseMoeBlock(nn.Module):
             "float16",
             "bfloat16",
         ]
+        # MLC_MOE_FUSED_COMBINE=0 restores scatter -> multiply -> sum (fp16 products, tree sum)
+        fused_combine = os.environ.get("MLC_MOE_FUSED_COMBINE", "1") != "0"
+        combined = False
         if num_tokens == 1:
             moe_hidden_states = _expert_forward(x_flat, expert_indices)
         elif isinstance(num_tokens, int) and 1 < num_tokens <= 5:
@@ -165,13 +168,29 @@ class Qwen35MoESparseMoeBlock(nn.Module):
                 )
             moe_hidden_states = op.take(x_flat, token_indices, axis=0)
             moe_hidden_states = _expert_forward(moe_hidden_states, indptr)
-            moe_hidden_states = op_ext.moe_misc.scatter_output(moe_hidden_states, reverse_indices)
+            if fused_combine:
+                # weighted sum read straight from the expert-sorted rows: no scatter copy
+                moe_hidden_states = op_ext.moe_misc.gather_combine(
+                    moe_hidden_states, cumsum, expert_indices, expert_weights
+                )
+                combined = True
+            else:
+                moe_hidden_states = op_ext.moe_misc.scatter_output(
+                    moe_hidden_states, reverse_indices
+                )
 
-        expert_weights = expert_weights.reshape(num_tokens, experts_per_tok, 1)
-        moe_hidden_states = (
-            moe_hidden_states.reshape(num_tokens, experts_per_tok, hidden_size) * expert_weights
-        )
-        moe_hidden_states = op_ext.moe_misc.moe_sum(moe_hidden_states, dim=1)
+        if combined:
+            pass
+        elif fused_combine:
+            moe_hidden_states = op_ext.moe_misc.weighted_sum(
+                moe_hidden_states.reshape(num_tokens, experts_per_tok, hidden_size), expert_weights
+            )
+        else:
+            expert_weights = expert_weights.reshape(num_tokens, experts_per_tok, 1)
+            moe_hidden_states = (
+                moe_hidden_states.reshape(num_tokens, experts_per_tok, hidden_size) * expert_weights
+            )
+            moe_hidden_states = op_ext.moe_misc.moe_sum(moe_hidden_states, dim=1)
 
         shared = self.shared_expert(x_flat)
         shared = op.sigmoid(self.shared_expert_gate(x_flat)) * shared

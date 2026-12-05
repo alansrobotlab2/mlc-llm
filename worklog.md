@@ -6,6 +6,81 @@ Format: one entry per work session. Keep it terse — what was done, what was le
 
 ---
 
+## 2026-12-04 (later) — Prefill glue: a third of prefill was one-element-per-thread kernels. Qwen4 pp512 689 → 911, Qwen3.6 846 → 1048
+
+Asked for more headroom on Qwen4. The per-kernel A/B against Qwen3.6 put all 4.4 ms/token of
+the decode gap in the hyper-connection path, but the larger finding was shared: 34% of a Qwen4
+prefill chunk (28% on Qwen3.6) was elementwise/gather glue running at 12-14 G elements/s
+whatever it touched. Nothing here is Qwen4-only except the HC items.
+
+**Numbers** (prose corpus, radix, same-session A/B; replay = `agent_replay_bench.py`, 2 episodes):
+
+| | pp128 | pp512 | pp2048 | decode | replay ttft mean / max |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 `lib_ringfix.so` | 446 | 689 | 762 | 48.2 | 794 / 911 ms |
+| Qwen4 `lib_v3.so` (= `lib.so`) | 523 | 911 | 1070 | 50.4 | 629 / 763 ms |
+| Qwen3.6 `lib.so` (shipping) | 551 | 846 | 946 | 60.1 | 637 / 728 ms |
+| Qwen3.6 `lib_wide.so` | 619 | 1048 | 1231 | 60.5 | 523 / 591 ms |
+
+Qwen4 replay at `gpu_memory_utilization=0.68`. Qwen3.6 `lib.so` was **not** replaced.
+
+**What changed, with the trace numbers (455-token chunk under nsys, 651 → 480 ms)**
+- `compiler_pass/wide_fallback.py` — `WideFallback` replaces `dl.gpu.Fallback` in the pipeline.
+  Stock Fallback: one fp16 per thread, 1024 threads per CTA, bound by CTA turnover. Now
+  `[blocks, 8, 256]` reordered so a thread's 8 elements are 256 apart (each load coalesces
+  with its warp neighbours). Bench (`scripts/ewise_sched_bench.py`, 512 tokens): add
+  303 → 140 us, take 549 → 131 us. Consecutive-element layout was worse past vec=4.
+  Static blocks under 2^18 elements (every decode kernel) and reduction blocks schedule
+  exactly as before.
+- `moe_misc.gather_combine` — the MoE output as one kernel reading the expert-sorted rows
+  through `cumsum`, in place of `scatter_output` → multiply → `moe_sum`: 559 + 1030 us → 102 us
+  per layer. Decode gets `weighted_sum` (4.2 → 2.5 us). fp32 accumulation in j order.
+  `MLC_MOE_FUSED_COMBINE=0` restores the old chain.
+- Qwen4 `_write_back`: one TE; the reshape form left product and sum as two passes at prefill
+  (263 + 315 → 94 us, 160 calls). Inject weights kept in an opaque kernel so the sigmoid is not
+  evaluated per stream element.
+- Qwen4 `_group_rms_norm_chunk` (prefill): scheduled sum-of-squares (CTA per token, warp per
+  group) + scaling pass, 247 → 53 + 79 us × 84. PLE conv as an explicit 4-term sum, 7.4 ms → 0.
+- dlight GEMV small-N tile for sm_87 (`3rdparty/tvm` `gemv.py`, `sm87_small_n`, 64 ≤ N ≤ 320):
+  HC down|inject 8192 → 260 gets (4, 128, 1), router 2048 → 256 gets (8, 32, 1). In the model:
+  HC 19.25 → 14.1 us × 80, router 11.1 → 8.6 us × 40. **This replaces `splitk_decode_linear`,
+  which is deleted**: the stock schedule is ~2x faster per byte than my split-K kernel and was
+  only slow for want of CTAs. `scripts/qwen4_hc_splitk_bench.py` → `scripts/gemv_tile_bench.py`.
+
+**Gates**
+- Qwen4 `lib_v3.so` (fp32 ref): raw 370/370 both modes; chat-turn 158/158 radix, 157/158
+  disable; negative control 351 failures. Tiny parity ALL PASS (worst rel 8e-7).
+- Qwen3.6 `lib_wide.so`: 139/139 both modes. 0.8B `lib_wide.so`: 361/361 both modes,
+  prefix-cache roundtrip and batch parity pass.
+
+**The "radix 157/158" item from the entry below is closed — it is a q4 near-tie, not state.**
+The one failing position (chat prompt 3, pos 0, HF margin 4.14) moves between modes by build:
+radix on `lib_ringfix`, disable on `lib_v3`. MLC's own distribution there (temperature 1,
+`top_logprobs`): '1' / 'Ten' / 'ten' within 1.4 nats in all four lib × mode runs, leader ahead by
+0.08-0.84. q4 took a 4.1-nat margin to under 1; rounding order picks the winner.
+
+**Measured and refused**
+- Tensor-core tile for the prefill HC GEMMs (12 CTAs for N=260): no tile beat the default
+  (258 us vs 260-518). Predicted a win from CTA count; wrong. Hook removed.
+- Retiling shared gate_up, shared down, out_proj: default is best at every tile tried.
+- Split-K configs at N=260 (splits 2-8 × warps 4-26): all within 10% of the one shipped.
+
+**Learned**
+- **A single-shape GEMV microbench reads its weight from L2.** The router benched at 4.3 us
+  and runs at 8.6 us in the model, where each layer's 1 MB is cold; split-K benched 30 us and
+  ran 19. Rank with the bench, size the gain from the trace.
+- The profile moved under the earlier GEMM work: "prefill is MoE-bound" was 52.5% in the GEMM
+  pair; it is now 37%, GDN recurrence 17%, in_proj 10%.
+
+**Not done**
+- GDN recurrence, 82 ms of a 480 ms chunk, 0.26 T MAC/s. HF's own prefill uses the chunked
+  delta rule (three 64-row GEMMs per chunk against the state); same MAC count, parallel within
+  a chunk. Never tried here. fp32, so no tensor cores: perhaps 2x on 17%.
+- GDN decode glue: ~16 small kernels × 30 layers, ~1 ms/token with gaps. Shared with the 0.8B
+  control, so it needs that model's exactness gate.
+- Decode is otherwise at the wall: in_proj, MoE gemv and lm_head are 89-103% of 156 GB/s.
+- `3rdparty/tvm` gemv.py edit is uncommitted, as is everything else.
+
 ## 2026-07-26e — Item 0i lands and retracts the roofline: the MoE is at 45% of the wall, not 85%
 
 Item 0i (the real expert histogram) was the queued task. It did what §17.9 predicted — moved numbers —

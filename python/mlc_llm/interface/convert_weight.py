@@ -191,7 +191,10 @@ def _convert_args(args: ConversionArgs) -> None:
         _param_generator(),
         str(args.output),
         meta_data=_metadata_callback,
-        encode_format="f32-to-bf16",
+        # float32 params are stored as bf16 by default. `MLC_TENSOR_CACHE_ENCODE=raw` keeps them
+        # fp32 — needed for exact q0f32 parity tests, where folded constants like the (1 + w)
+        # RMSNorm weights are not bf16-representable even when the checkpoint is bf16.
+        encode_format=os.environ.get("MLC_TENSOR_CACHE_ENCODE", "f32-to-bf16"),
         show_progress=False,
     )
     if named_params:

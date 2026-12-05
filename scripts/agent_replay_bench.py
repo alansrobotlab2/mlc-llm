@@ -155,6 +155,8 @@ def main():
         "over the tokens the model generated and the script replaced.",
     )
     ap.add_argument("--max-tokens", type=int, default=200)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.5,
+                    help="alfiebot's mlc_llm_serve_node default is 0.5")
     ap.add_argument("--episodes", type=int, default=2)
     ap.add_argument("--label", default="")
     ap.add_argument("--out", required=True)
@@ -167,7 +169,7 @@ def main():
     cfg = dict(
         prefix_cache_mode=args.prefix_cache_mode,
         max_num_sequence=args.max_num_sequence,
-        gpu_memory_utilization=0.5,
+        gpu_memory_utilization=args.gpu_memory_utilization,
     )
     if args.prefix_cache_mode == "radix":
         cfg.update(

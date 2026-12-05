@@ -405,8 +405,14 @@ class RNNState(Object):
 
         Writes `data[i, t, *vs]` to `storage[seq_slot_ids[i],
         (history_slot_ids[i] + 1 + t) mod max_history, *vs]` for each batch element `i`
-        and inner-seq position `t`. Caller must guarantee `max_history >= seq_len + 1`
-        so writes do not collide.
+        and inner-seq position `t`.
+
+        Only positions `t >= seq_len - max_history` are written: an earlier `t` lands in a
+        slot that a later `t' == t (mod max_history)` overwrites, and the copies run in
+        parallel, so writing both is a race whose winner is unspecified -- with
+        `seq_len > max_history` (any real prefill into a 16-64 slot ring) the slot holding
+        the current state could end up with an earlier position's state. Same guard as the
+        GDN history kernels (`qwen35_model`); no effect when `seq_len <= max_history`.
         """
 
         def _func_one_dim():
@@ -436,7 +442,8 @@ class RNNState(Object):
                             history_id: T.int32 = (
                                 history_slot_ids[vi] + 1 + vt
                             ) % T.cast(max_history, "int32")
-                            storage[seq_id, history_id, vs] = data[vi, vt, vs]
+                            if vt + T.cast(max_history, "int32") >= seq_len:
+                                storage[seq_id, history_id, vs] = data[vi, vt, vs]
 
             return f
 
@@ -465,11 +472,12 @@ class RNNState(Object):
                             history_id: T.int32 = (
                                 history_slot_ids[vi] + 1 + vt
                             ) % T.cast(max_history, "int32")
-                            T.buffer_store(
-                                storage,
-                                T.BufferLoad(data, [vi, vt, *vs]),
-                                [seq_id, history_id, *vs],
-                            )
+                            if vt + T.cast(max_history, "int32") >= seq_len:
+                                T.buffer_store(
+                                    storage,
+                                    T.BufferLoad(data, [vi, vt, *vs]),
+                                    [seq_id, history_id, *vs],
+                                )
 
             return f
 

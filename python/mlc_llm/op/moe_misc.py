@@ -719,6 +719,64 @@ def get_indptr(
     )
 
 
+def gather_combine(x: Tensor, cumsum: Tensor, expert_indices: Tensor, weights: Tensor) -> Tensor:
+    """Weighted sum of each token's expert outputs, read straight from the expert-sorted rows.
+
+    `out[b] = sum_j weights[b, j] * x[cumsum[expert_indices[b, j] * batch + b] - 1]` — the
+    row `(b, j)` was shuffled to (see `get_indices`). One elementwise kernel in place of
+    `scatter_output` -> multiply -> `moe_sum`: that chain copies the (batch * topk, hidden)
+    tensor once and then reduces it with an 8-wide cross-thread reduction, 559 + 1030 us per
+    layer on a 512-token chunk of the 35B. Terms are accumulated in fp32, in j order.
+
+    Parameters
+    ----------
+    x : Tensor
+        Expert outputs in shuffled order, [batch_size * experts_per_tok, hidden_size].
+    cumsum : Tensor
+        `moe_cumsum` result, [num_experts * batch_size], int32.
+    expert_indices : Tensor
+        [batch_size, experts_per_tok], int32.
+    weights : Tensor
+        [batch_size, experts_per_tok].
+    """
+    batch_size, experts_per_tok = expert_indices.shape
+    hidden_size = x.shape[1]
+
+    def compute(x: te.Tensor, cs: te.Tensor, ei: te.Tensor, w: te.Tensor):
+        def f(b, h):
+            acc = None
+            for j in range(experts_per_tok):
+                pos = cs[ei[b, j].astype("int64") * batch_size + b] - 1
+                term = x[pos, h].astype("float32") * w[b, j].astype("float32")
+                acc = term if acc is None else acc + term
+            return acc.astype(x.dtype)
+
+        return te.compute((batch_size, hidden_size), f, name="moe_gather_combine")
+
+    return op.tensor_expr_op(compute, "moe_gather_combine", [x, cumsum, expert_indices, weights])
+
+
+def weighted_sum(x: Tensor, weights: Tensor) -> Tensor:
+    """`sum_j weights[b, j] * x[b, j, :]` as an explicit elementwise sum, fp32 accumulation.
+
+    For `x` of [batch_size, experts_per_tok, hidden_size] in token order (the decode path);
+    `op.sum` over the 8-wide axis lowers to a cross-thread reduction of 128 CTAs per token.
+    """
+    batch_size, experts_per_tok, hidden_size = x.shape
+
+    def compute(x: te.Tensor, w: te.Tensor):
+        def f(b, h):
+            acc = None
+            for j in range(experts_per_tok):
+                term = x[b, j, h].astype("float32") * w[b, j].astype("float32")
+                acc = term if acc is None else acc + term
+            return acc.astype(x.dtype)
+
+        return te.compute((batch_size, hidden_size), f, name="moe_weighted_sum")
+
+    return op.tensor_expr_op(compute, "moe_weighted_sum", [x, weights])
+
+
 def scatter_output(x: Tensor, indices: Tensor) -> Tensor:
     """Scatter the output of MoE experts back to the original positions.
 
